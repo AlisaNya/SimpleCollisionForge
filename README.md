@@ -9,7 +9,6 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6%20%E2%80%93%205.9-black)
-![Type](https://img.shields.io/badge/module-Editor%20only-informational)
 
 ---
 
