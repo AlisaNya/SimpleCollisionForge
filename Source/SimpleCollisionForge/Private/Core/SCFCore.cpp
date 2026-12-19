@@ -640,4 +640,62 @@ FBoxResult RectToBox(const FPlaneRect& R, double Thickness, EThicknessMode Mode)
 	}
 	return B;
 }
+
+bool RayTriangle(const FVector& O, const FVector& D, const FVector& A, const FVector& B, const FVector& C, double& OutT)
+{
+	const FVector E1 = B - A;
+	const FVector E2 = C - A;
+	const FVector Pv = Cross(D, E2);
+	const double Det = Dot(E1, Pv);
+	if (FMath::Abs(Det) < 1e-12) { return false; }
+	const double Inv = 1.0 / Det;
+	const FVector Tv = O - A;
+	const double U = Dot(Tv, Pv) * Inv;
+	if (U < 0.0 || U > 1.0) { return false; }
+	const FVector Qv = Cross(Tv, E1);
+	const double V = Dot(D, Qv) * Inv;
+	if (V < 0.0 || U + V > 1.0) { return false; }
+	const double T = Dot(E2, Qv) * Inv;
+	if (T <= 1e-9) { return false; }
+	OutT = T;
+	return true;
+}
+
+int32 PickVertexNearRay(const TArray<FVector>& Verts, const FVector& O, const FVector& D, double TolAngle)
+{
+	int32 Best = -1;
+	double BestT = 1e300;
+	for (int32 i = 0; i < Verts.Num(); ++i)
+	{
+		const FVector V = Verts[i] - O;
+		const double T = Dot(V, D);
+		if (T <= 1e-6) { continue; }
+		const double Perp = (V - D * T).Size();
+		if (Perp / T <= TolAngle && T < BestT)
+		{
+			BestT = T;
+			Best = i;
+		}
+	}
+	return Best;
+}
+
+int32 PickTriangle(const FPlaneSet& S, const FVector& O, const FVector& D, double& OutT)
+{
+	int32 Best = -1;
+	double BestT = 1e300;
+	const int32 NumTris = S.TriArea.Num();
+	for (int32 t = 0; t < NumTris; ++t)
+	{
+		if (S.TriArea[t] <= 0.0) { continue; }
+		double T;
+		if (RayTriangle(O, D, S.Positions[S.Indices[t * 3]], S.Positions[S.Indices[t * 3 + 1]], S.Positions[S.Indices[t * 3 + 2]], T) && T < BestT)
+		{
+			BestT = T;
+			Best = t;
+		}
+	}
+	OutT = BestT;
+	return Best;
+}
 }

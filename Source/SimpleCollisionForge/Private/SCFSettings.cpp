@@ -3,6 +3,38 @@
 #include "SCFEditorUtils.h"
 #include "Engine/StaticMesh.h"
 
+void USCFToolSettings::ApplyPreset()
+{
+	switch (Preset)
+	{
+	case ESCFPreset::Rough:
+		AngleTolerance = 8.0f; PlaneTolerance = 2.0f; MinPlaneArea = 2500.0f;
+		SingleBoxFillRatio = 0.85f; MinOpeningSize = 20.0f; MinBoxSize = 20.0f; MaxBoxesPerPlane = 6;
+		break;
+	case ESCFPreset::Balanced:
+		AngleTolerance = 3.0f; PlaneTolerance = 1.0f; MinPlaneArea = 400.0f;
+		SingleBoxFillRatio = 0.92f; MinOpeningSize = 8.0f; MinBoxSize = 8.0f; MaxBoxesPerPlane = 12;
+		break;
+	case ESCFPreset::Precise:
+		AngleTolerance = 1.5f; PlaneTolerance = 0.3f; MinPlaneArea = 50.0f;
+		SingleBoxFillRatio = 0.97f; MinOpeningSize = 3.0f; MinBoxSize = 3.0f; MaxBoxesPerPlane = 24;
+		break;
+	default:
+		break;
+	}
+}
+
+#if WITH_EDITOR
+void USCFToolSettings::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+	if (PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(USCFToolSettings, Preset))
+	{
+		ApplyPreset();
+	}
+}
+#endif
+
 SCF::FParams USCFToolSettings::MakeParams() const
 {
 	SCF::FParams P;

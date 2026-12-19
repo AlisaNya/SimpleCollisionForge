@@ -1,8 +1,10 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Core/SCFCore.h"
 
 class UStaticMesh;
+class UStaticMeshComponent;
 class USCFToolSettings;
 
 struct FSCFResult
@@ -21,7 +23,20 @@ namespace SCFEditorUtils
 	/** Removes boxes named SCF_*; returns how many. */
 	int32 RemoveGenerated(UStaticMesh* Mesh);
 
-	// Marker workflow (operates on the selected mesh actor + SCF marker actors in the editor world).
+	// ---- shared building blocks (used by the buttons and by the viewport pick mode) ----
+	bool ExtractMeshForTool(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError);
+
+	/** First selected (non-marker) actor's static mesh component, or null. */
+	UStaticMeshComponent* GetSelectedMeshComponent();
+
+	/** One box through 3+ points given in mesh-local space. */
+	FSCFResult AddBoxFromLocalPoints(UStaticMesh* Mesh, const TArray<FVector>& LocalPoints, const USCFToolSettings& S);
+
+	/** Boxes for the given planes of an already analysed set. */
+	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+		const SCF::FParams& Params, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean);
+
+	// ---- marker workflow (selected mesh actor + SCF marker actors in the editor world) ----
 	void SpawnMarker(USCFToolSettings& S);
 	FSCFResult SnapMarkers(USCFToolSettings& S);
 	FSCFResult BoxFromMarkers(USCFToolSettings& S);

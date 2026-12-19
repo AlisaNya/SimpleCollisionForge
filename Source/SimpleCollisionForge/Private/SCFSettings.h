@@ -23,6 +23,15 @@ enum class ESCFCleanMode : uint8
 	ClearAllSimple     UMETA(DisplayName = "Clear ALL simple collision first")
 };
 
+UENUM()
+enum class ESCFPreset : uint8
+{
+	Custom   UMETA(DisplayName = "Custom (edit values below)"),
+	Rough    UMETA(DisplayName = "Rough - few big boxes, fastest"),
+	Balanced UMETA(DisplayName = "Balanced"),
+	Precise  UMETA(DisplayName = "Precise - small openings and details")
+};
+
 /**
  * Settings + buttons shown in the Simple Collision Forge window.
  * The functions below are wired to the buttons at the top of the tool window.
@@ -36,6 +45,10 @@ public:
 	// ---------------- Target ----------------
 	UPROPERTY(EditAnywhere, Category = "0 Target")
 	TObjectPtr<UStaticMesh> TargetMesh = nullptr;
+
+	/** Picking a preset overwrites the detection and box values below. Editing any of them afterwards is fine. */
+	UPROPERTY(EditAnywhere, Category = "0 Target")
+	ESCFPreset Preset = ESCFPreset::Balanced;
 
 	/** Mesh LOD whose vertices are analysed. */
 	UPROPERTY(EditAnywhere, config, Category = "0 Target", meta = (ClampMin = "0", ClampMax = "7"))
@@ -145,6 +158,12 @@ public:
 
 	UFUNCTION()
 	void DeleteAllMarkers();
+
+	void ApplyPreset();
+
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
 
 	SCF::FParams MakeParams() const;
 	SCF::EThicknessMode GetThicknessMode(ESCFThicknessMode M) const;

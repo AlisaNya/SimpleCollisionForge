@@ -81,4 +81,14 @@ namespace SCF
 	void FlipRect(FPlaneRect& Rect);
 
 	FBoxResult RectToBox(const FPlaneRect& Rect, double Thickness, EThicknessMode Mode);
+
+	// ---- picking helpers (viewport tool) ----
+	// Moller-Trumbore, double sided. Returns hit distance along D (D need not be normalised).
+	bool RayTriangle(const FVector& O, const FVector& D, const FVector& A, const FVector& B, const FVector& C, double& OutT);
+
+	// Nearest-to-camera vertex whose angular distance from the ray is <= TolAngle (radians). D must be normalised. -1 if none.
+	int32 PickVertexNearRay(const TArray<FVector>& Verts, const FVector& O, const FVector& D, double TolAngle);
+
+	// Nearest triangle hit by the ray (in the same space as the plane set). Returns triangle index or -1.
+	int32 PickTriangle(const FPlaneSet& Set, const FVector& O, const FVector& D, double& OutT);
 }

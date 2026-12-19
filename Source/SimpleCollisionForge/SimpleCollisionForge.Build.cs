@@ -19,6 +19,8 @@ public class SimpleCollisionForge : ModuleRules
 			"SlateCore",
 			"InputCore",
 			"UnrealEd",
+			"EditorFramework",
+			"InteractiveToolsFramework",
 			"ToolMenus",
 			"ContentBrowser",
 			"PropertyEditor",

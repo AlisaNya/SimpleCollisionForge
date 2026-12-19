@@ -242,6 +242,91 @@ namespace SCFEditorUtils
 		}
 	}
 
+	bool ExtractMeshForTool(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+	{
+		return ExtractMesh(Mesh, LOD, OutPos, OutIdx, OutError);
+	}
+
+	UStaticMeshComponent* GetSelectedMeshComponent()
+	{
+		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+		if (!Sel) { return nullptr; }
+		for (FSelectionIterator It(*Sel); It; ++It)
+		{
+			AActor* A = Cast<AActor>(*It);
+			if (!A || Cast<ASCFMarkerActor>(A)) { continue; }
+			TArray<UStaticMeshComponent*> Comps;
+			A->GetComponents(Comps);
+			for (UStaticMeshComponent* C : Comps)
+			{
+				if (C && C->GetStaticMesh())
+				{
+					GLastTargetComp = C;
+					return C;
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	FSCFResult AddBoxFromLocalPoints(UStaticMesh* Mesh, const TArray<FVector>& LocalPoints, const USCFToolSettings& S)
+	{
+		FSCFResult R;
+		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+		if (LocalPoints.Num() < 3) { R.Message = TEXT("Need at least 3 points."); return R; }
+
+		SCF::FPlaneRect Rect;
+		if (!SCF::FitRectToPoints(LocalPoints, Rect))
+		{
+			R.Message = TEXT("Points are collinear - cannot define a plane.");
+			return R;
+		}
+		// Face away from the mesh bounds centre so 'Behind' means 'towards the inside'.
+		const FVector Pivot = Mesh->GetBounds().Origin;
+		if (FVector::DotProduct(Rect.Normal, Rect.Center - Pivot) < 0.0)
+		{
+			SCF::FlipRect(Rect);
+		}
+
+		TArray<SCF::FBoxResult> Boxes;
+		Boxes.Add(SCF::RectToBox(Rect, S.Thickness, S.GetThicknessMode(S.MarkerThicknessMode)));
+		R.Planes = 1;
+		R.Boxes = AddBoxes(Mesh, Boxes, TEXT("SCF_Marker"), S, false);
+		R.bOk = R.Boxes > 0;
+		R.Message = FString::Printf(TEXT("%s: 1 box from %d point(s)."), *Mesh->GetName(), LocalPoints.Num());
+		return R;
+	}
+
+	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+		const SCF::FParams& P, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+	{
+		FSCFResult R;
+		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+
+		const SCF::EThicknessMode Mode = S.GetThicknessMode(S.ThicknessMode);
+		TArray<SCF::FBoxResult> Boxes;
+		for (const int32 ci : ClusterIds)
+		{
+			TArray<SCF::FPlaneRect> Rects;
+			SCF::BuildRects(Set, ci, P, Rects);
+			++R.Planes;
+			for (const SCF::FPlaneRect& Rect : Rects)
+			{
+				if (Boxes.Num() >= S.MaxTotalBoxes) { break; }
+				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, Mode));
+			}
+		}
+		if (Boxes.Num() == 0)
+		{
+			R.Message = FString::Printf(TEXT("No boxes from %d plane(s) (filters too strict?)."), ClusterIds.Num());
+			return R;
+		}
+		R.Boxes = AddBoxes(Mesh, Boxes, NameTag, S, bAllowClean);
+		R.bOk = R.Boxes > 0;
+		R.Message = FString::Printf(TEXT("%s: %d plane(s) -> %d box(es)."), *Mesh->GetName(), R.Planes, R.Boxes);
+		return R;
+	}
+
 	FSCFResult GenerateAuto(UStaticMesh* Mesh, const USCFToolSettings& S)
 	{
 		FSCFResult R;
@@ -258,35 +343,19 @@ namespace SCFEditorUtils
 		UE_LOG(LogSCF, Log, TEXT("[%s] LOD%d: %d verts, %d tris -> %d plane(s) after filters"),
 			*Mesh->GetName(), S.SourceLOD, Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
 
-		const SCF::EThicknessMode Mode = S.GetThicknessMode(S.ThicknessMode);
-		TArray<SCF::FBoxResult> Boxes;
+		TArray<int32> Ids;
 		for (int32 ci = 0; ci < Set.Clusters.Num(); ++ci)
 		{
-			if (S.bSkipDownFacingPlanes && Set.Clusters[ci].Normal.Z < -0.7)
-			{
-				continue;
-			}
-			TArray<SCF::FPlaneRect> Rects;
-			SCF::BuildRects(Set, ci, P, Rects);
-			++R.Planes;
-			for (const SCF::FPlaneRect& Rect : Rects)
-			{
-				if (Boxes.Num() >= S.MaxTotalBoxes) { break; }
-				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, Mode));
-			}
+			if (S.bSkipDownFacingPlanes && Set.Clusters[ci].Normal.Z < -0.7) { continue; }
+			Ids.Add(ci);
 		}
-
-		if (Boxes.Num() == 0)
+		if (Ids.Num() == 0)
 		{
 			R.Message = FString::Printf(TEXT("No boxes: %d verts, %d tris, %d plane(s). Lower 'Min Plane Area' / 'Min Box Size' or raise the tolerances."),
 				Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
 			return R;
 		}
-
-		R.Boxes = AddBoxes(Mesh, Boxes, TEXT("SCF_Auto"), S, true);
-		R.bOk = R.Boxes > 0;
-		R.Message = FString::Printf(TEXT("%s: %d plane(s) -> %d box(es)."), *Mesh->GetName(), R.Planes, R.Boxes);
-		return R;
+		return AddBoxesFromPlanes(Mesh, Set, Ids, P, S, TEXT("SCF_Auto"), true);
 	}
 
 	int32 RemoveGenerated(UStaticMesh* Mesh)
@@ -390,25 +459,7 @@ namespace SCFEditorUtils
 			Local.Add(XForm.InverseTransformPosition(M->GetActorLocation()));
 		}
 
-		SCF::FPlaneRect Rect;
-		if (!SCF::FitRectToPoints(Local, Rect))
-		{
-			R.Message = TEXT("Markers are collinear - cannot define a plane.");
-			return R;
-		}
-		// Face away from the mesh bounds centre so 'Behind' means 'towards the inside'.
-		const FVector Pivot = Ctx.Mesh->GetBounds().Origin;
-		if (FVector::DotProduct(Rect.Normal, Rect.Center - Pivot) < 0.0)
-		{
-			SCF::FlipRect(Rect);
-		}
-
-		TArray<SCF::FBoxResult> Boxes;
-		Boxes.Add(SCF::RectToBox(Rect, S.Thickness, S.GetThicknessMode(S.MarkerThicknessMode)));
-		R.Boxes = AddBoxes(Ctx.Mesh, Boxes, TEXT("SCF_Marker"), S, false);
-		R.Planes = 1;
-		R.bOk = R.Boxes > 0;
-		R.Message = FString::Printf(TEXT("%s: 1 box from %d marker(s)."), *Ctx.Mesh->GetName(), Ctx.Markers.Num());
+		R = AddBoxFromLocalPoints(Ctx.Mesh, Local, S);
 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
 		return R;
 	}
@@ -434,12 +485,12 @@ namespace SCFEditorUtils
 
 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
 		const double Scale = FMath::Max(Ctx.Comp->GetComponentScale().GetMax(), 1e-3);
-		TSet<int32> Picked;
+		TArray<int32> Picked;
 		for (ASCFMarkerActor* M : Ctx.Markers)
 		{
 			const FVector L = XForm.InverseTransformPosition(M->GetActorLocation());
 			const int32 ci = SCF::FindClusterNearPoint(Set, L, S.MarkerPlaneSearchRadius / Scale);
-			if (ci >= 0) { Picked.Add(ci); }
+			if (ci >= 0) { Picked.AddUnique(ci); }
 		}
 		if (Picked.Num() == 0)
 		{
@@ -447,20 +498,7 @@ namespace SCFEditorUtils
 			return R;
 		}
 
-		TArray<SCF::FBoxResult> Boxes;
-		for (const int32 ci : Picked)
-		{
-			TArray<SCF::FPlaneRect> Rects;
-			SCF::BuildRects(Set, ci, P, Rects);
-			for (const SCF::FPlaneRect& Rect : Rects)
-			{
-				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, S.GetThicknessMode(S.ThicknessMode)));
-			}
-		}
-		R.Planes = Picked.Num();
-		R.Boxes = AddBoxes(Ctx.Mesh, Boxes, TEXT("SCF_Plane"), S, false);
-		R.bOk = R.Boxes > 0;
-		R.Message = FString::Printf(TEXT("%s: %d plane(s) from markers -> %d box(es)."), *Ctx.Mesh->GetName(), R.Planes, R.Boxes);
+		R = AddBoxesFromPlanes(Ctx.Mesh, Set, Picked, P, S, TEXT("SCF_Plane"), false);
 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
 		return R;
 	}

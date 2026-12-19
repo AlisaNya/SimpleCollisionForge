@@ -3,6 +3,8 @@
 
 #include "SCFEditorUtils.h"
 #include "SCFSettings.h"
+#include "SCFPickMode.h"            // SCF_PICKMODE
+#include "EditorModeManager.h"       // SCF_PICKMODE
 
 #include "AssetRegistry/AssetData.h"
 #include "ContentBrowserMenuContexts.h"
@@ -185,6 +187,14 @@ private:
 
 		const TSharedRef<SWidget> Content =
 			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f) // SCF_PICKMODE (this slot)
+			[
+				SNew(SButton)
+				.HAlign(HAlign_Center)
+				.Text(LOCTEXT("PickBtn", "Pick in viewport (toggle mode)"))
+				.ToolTipText(LOCTEXT("PickTip", "Select a Static Mesh actor in the level, then click vertices / planes directly in the viewport. Preview shows what Auto would build."))
+				.OnClicked_Lambda([this]() { TogglePickMode(); return FReply::Handled(); })
+			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f)
 			[
 				SNew(STextBlock).Text(LOCTEXT("AutoHdr", "Auto (whole mesh)"))
@@ -227,6 +237,22 @@ private:
 			];
 		Window->SetOnWindowClosed(FOnWindowClosed::CreateRaw(this, &FSimpleCollisionForgeModule::OnWindowClosed));
 		FSlateApplication::Get().AddWindow(Window.ToSharedRef());
+	}
+
+	void TogglePickMode() // SCF_PICKMODE
+	{
+		FEditorModeTools& Tools = GLevelEditorModeTools();
+		if (Tools.IsModeActive(USCFPickMode::EM_ID))
+		{
+			Tools.DeactivateMode(USCFPickMode::EM_ID);
+			return;
+		}
+		if (!SCFEditorUtils::GetSelectedMeshComponent())
+		{
+			SCFEditorUtils::Toast(TEXT("Select a Static Mesh actor in the level first."), false);
+			return;
+		}
+		Tools.ActivateMode(USCFPickMode::EM_ID);
 	}
 
 	void OnWindowClosed(const TSharedRef<SWindow>&)
