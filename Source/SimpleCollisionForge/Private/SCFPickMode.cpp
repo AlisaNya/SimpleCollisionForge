@@ -1,5 +1,3 @@
-﻿// Copyright UnrealEssence. All Rights Reserved.
-
 #include "SCFPickMode.h"
 
 #include "SCFEditorUtils.h"
@@ -100,8 +98,23 @@ void USCFPickMode::Rebuild()
 		if (S->bSkipDownFacingPlanes && Set.Clusters[ci].Normal.Z < -0.7) { continue; }
 		FAutoEntry E;
 		E.Cluster = ci;
-		SCF::BuildRects(Set, ci, AutoParams, E.Rects);
+		SCF::BuildShapes(Set, ci, AutoParams, E.Rects, E.Polys);
 		Auto.Add(MoveTemp(E));
+	}
+
+	// LOD agreement: planes that other LODs do not confirm start out excluded (red). Ctrl+LMB brings them back.
+	Excluded.Reset();
+	if (S->SourceLOD < 0)
+	{
+		TArray<int32> Ids;
+		for (const FAutoEntry& E : Auto) { Ids.Add(E.Cluster); }
+		TArray<int32> Rejected;
+		SCFEditorUtils::FindLODDisagreements(M, SCFEditorUtils::ResolveSourceLOD(M, S->SourceLOD), Set, Ids, *S, Rejected);
+		for (const int32 Id : Rejected) { Excluded.Add(Id); }
+		if (Rejected.Num() > 0)
+		{
+			SCFEditorUtils::Toast(FString::Printf(TEXT("%d plane(s) not present in all LODs are excluded (red)."), Rejected.Num()), true);
+		}
 	}
 	bValid = true;
 }
@@ -369,6 +382,14 @@ void USCFPickMode::Render(const FSceneView* View, FViewport* Viewport, FPrimitiv
 			for (const SCF::FPlaneRect& R : E.Rects)
 			{
 				DrawRectWorld(PDI, R, Col, bExcluded ? 0.5f : 1.0f);
+			}
+			for (const SCF::FPlanePoly& Poly : E.Polys)
+			{
+				const int32 N = Poly.Verts.Num();
+				for (int32 i = 0; i < N; ++i)
+				{
+					PDI->DrawLine(XF.TransformPosition(Poly.Verts[i]), XF.TransformPosition(Poly.Verts[(i + 1) % N]), Col, SDPG_Foreground, bExcluded ? 0.5f : 1.0f);
+				}
 			}
 		}
 	}

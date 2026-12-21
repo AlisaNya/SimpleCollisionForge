@@ -1,5 +1,3 @@
-﻿// Copyright UnrealEssence. All Rights Reserved.
-
 #pragma once
 
 #include "CoreMinimal.h"
@@ -48,6 +46,7 @@ private:
 	{
 		int32 Cluster = -1;
 		TArray<SCF::FPlaneRect> Rects;
+		TArray<SCF::FPlanePoly> Polys; // convex outlines (triangles, arches), mesh-local
 	};
 
 	void Rebuild();

@@ -171,7 +171,7 @@ private:
 		DetailsView = PropertyModule.CreateDetailView(Args);
 		DetailsView->SetObject(Settings);
 
-		auto MakeButton = [Settings](const FString& Label, const FString& Tip, void (USCFToolSettings::*Fn)()) -> TSharedRef<SWidget>
+		auto MakeButton = [this, Settings](const FString& Label, const FString& Tip, void (USCFToolSettings::*Fn)()) -> TSharedRef<SWidget>
 		{
 			return SNew(SButton)
 				.HAlign(HAlign_Center)
@@ -181,6 +181,7 @@ private:
 				{
 					UE_LOG(LogSCFModule, Log, TEXT("Button pressed: %s"), *Label);
 					(Settings->*Fn)();
+					//if (DetailsView.IsValid()) { DetailsView->ForceRefresh(); } // TODO ; See 
 					return FReply::Handled();
 				});
 		};
@@ -204,6 +205,22 @@ private:
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Generate"), TEXT("Detect planes on Target Mesh and add boxes."), &USCFToolSettings::GenerateAuto) ]
 				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Remove generated"), TEXT("Remove boxes made by this tool (SCF_*)."), &USCFToolSettings::RemoveGeneratedBoxes) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f)
+			[
+				SNew(STextBlock).Text(LOCTEXT("ChainHdr", "LOD chain / batch (separate meshes per LOD)"))
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 2.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Find LODs by name"), TEXT("Look for Name_LOD0, Name_LOD1... next to the Target Mesh."), &USCFToolSettings::FindLODsByName) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Generate for LOD chain"), TEXT("Build collision for every mesh in 'LOD Meshes' (found automatically if empty)."), &USCFToolSettings::GenerateForLODChain) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 2.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Run on folder"), TEXT("Process 'Batch Folder' according to 'Batch Mode'."), &USCFToolSettings::RunOnFolder) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Run on Content Browser selection"), TEXT("Process the selected folders / meshes according to 'Batch Mode'."), &USCFToolSettings::RunOnContentBrowserSelection) ]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f)
 			[

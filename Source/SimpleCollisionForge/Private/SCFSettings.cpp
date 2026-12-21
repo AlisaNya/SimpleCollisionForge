@@ -1,6 +1,7 @@
 #include "SCFSettings.h"
 
 #include "SCFEditorUtils.h"
+// #include "SCFLODChain.h"
 #include "Engine/StaticMesh.h"
 
 void USCFToolSettings::ApplyPreset()
@@ -47,6 +48,16 @@ SCF::FParams USCFToolSettings::MakeParams() const
 	P.MinRectSize = MinBoxSize;
 	P.MaxBoxesPerPlane = MaxBoxesPerPlane;
 	P.MaxPlanes = MaxPlanes;
+	switch (ShapeMode)
+	{
+	case ESCFShapeMode::BoxesOnly:    P.ShapeMode = SCF::EShapeMode::Boxes; break;
+	case ESCFShapeMode::ConvexPieces: P.ShapeMode = SCF::EShapeMode::Convex; break;
+	default:                          P.ShapeMode = SCF::EShapeMode::Triangles; break;
+	}
+	P.bMergeTrianglesToBoxes = bMergeTrianglesToBoxes;
+	P.MaxShapesPerPlane = MaxShapesPerPlane;
+	P.MaxShapeSize = bSplitLargeShapes ? MaxShapeSize : 0.0;
+	P.MaxHullVertices = MaxHullVertices;
 	return P;
 }
 
@@ -69,6 +80,46 @@ void USCFToolSettings::GenerateAuto()
 	}
 	const FSCFResult R = SCFEditorUtils::GenerateAuto(TargetMesh, *this);
 	SCFEditorUtils::Toast(R.Message, R.bOk);
+}
+
+void USCFToolSettings::FindLODsByName()
+{
+	// if (!TargetMesh) { SCFEditorUtils::Toast(TEXT("Pick a Target Mesh first."), false); return; }
+	// TArray<UStaticMesh*> Found;
+	// SCFLODChain::FindChainByName(TargetMesh, Found);
+	// LODMeshes.Reset();
+	// int32 Count = 0;
+	// for (UStaticMesh* M : Found) { LODMeshes.Add(M); if (M) { ++Count; } }
+	// SCFEditorUtils::Toast(FString::Printf(TEXT("Found %d mesh(es) for the LOD chain of %s (by name Name_LODn)."), Count, *TargetMesh->GetName()), Count > 0);
+}
+
+void USCFToolSettings::GenerateForLODChain()
+{
+	// if (LODMeshes.Num() == 0)
+	// {
+	// 	if (!TargetMesh) { SCFEditorUtils::Toast(TEXT("Pick a Target Mesh or fill 'LOD Meshes'."), false); return; }
+	// 	FindLODsByName();
+	// }
+	// TArray<UStaticMesh*> Meshes;
+	// for (UStaticMesh* M : LODMeshes) { if (M) { Meshes.AddUnique(M); } }
+	// if (Meshes.Num() == 0 && TargetMesh) { Meshes.Add(TargetMesh); } // no LOD meshes found: at least the one we have
+	// const FSCFResult R = SCFLODChain::GenerateForMeshes(Meshes, *this);
+	// SCFEditorUtils::Toast(R.Message, R.bOk);
+}
+
+void USCFToolSettings::RunOnFolder()
+{
+	// const FSCFResult R = SCFLODChain::RunOnFolders({ BatchFolder.Path }, {}, *this);
+	// SCFEditorUtils::Toast(R.Message, R.bOk);
+}
+
+void USCFToolSettings::RunOnContentBrowserSelection()
+{
+	// TArray<FString> Folders;
+	// TArray<UStaticMesh*> Meshes;
+	// SCFLODChain::GetContentBrowserSelection(Folders, Meshes);
+	// const FSCFResult R = SCFLODChain::RunOnFolders(Folders, Meshes, *this);
+	// SCFEditorUtils::Toast(R.Message, R.bOk);
 }
 
 void USCFToolSettings::RemoveGeneratedBoxes()

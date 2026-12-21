@@ -5,6 +5,13 @@
 
 namespace SCF
 {
+	enum class EShapeMode : uint8
+	{
+		Boxes,      // rectangles only
+		Triangles,  // convex pieces cut into triangles; pieces that are rectangles become boxes (optional)
+		Convex      // convex pieces kept whole (up to MaxHullVertices corners); rectangles become boxes
+	};
+
 	struct FParams
 	{
 		double AngleToleranceDeg = 3.0;      // max normal deviation inside one plane
@@ -17,6 +24,11 @@ namespace SCF
 		double MinRectSize = 4.0;            // boxes thinner/narrower than this are dropped (cm)
 		int32 MaxBoxesPerPlane = 12;
 		int32 MaxPlanes = 64;
+		EShapeMode ShapeMode = EShapeMode::Triangles;
+		bool bMergeTrianglesToBoxes = true;  // Triangles mode: a rectangular piece (e.g. two triangles) becomes ONE box
+		int32 MaxShapesPerPlane = 32;        // Triangles / Convex modes: keep the largest N shapes of a plane
+		double MaxShapeSize = 0.0;           // > 0: shapes whose longest side exceeds this (cm) are split into smaller ones
+		int32 MaxHullVertices = 8;           // convex outline is simplified to at most this many corners
 	};
 
 	struct FCluster
@@ -72,6 +84,31 @@ namespace SCF
 	// Turn one detected plane into 1..N rectangles (several if the plane has holes, e.g. a door).
 	void BuildRects(const FPlaneSet& Set, int32 ClusterIndex, const FParams& Params, TArray<FPlaneRect>& OutRects);
 
+	// Convex polygon lying in a plane (corners on the plane, 3D, counter-clockwise around Normal).
+	struct FPlanePoly
+	{
+		FVector Normal = FVector(0, 0, 1);
+		TArray<FVector> Verts;
+		int32 ClusterIndex = -1;
+	};
+
+	// Convex solid: the polygon extruded along its normal. Vertex list only (UE cooks the hull itself).
+	struct FConvexPrism
+	{
+		TArray<FVector> Verts;
+	};
+
+	// Shapes for one plane according to Params.ShapeMode:
+	//  Boxes     : rectangles (raster decomposition, holes respected).
+	//  Triangles : the plane's own triangles are merged into convex pieces; rectangular pieces become boxes
+	//              (if bMergeTrianglesToBoxes), every other piece is cut into triangles (each becomes a thin slab).
+	//  Convex    : like Triangles, but a non-rectangular piece stays ONE convex polygon (<= MaxHullVertices corners).
+	// Shapes larger than MaxShapeSize are split. Holes (doors, windows) stay open in every mode.
+	void BuildShapes(const FPlaneSet& Set, int32 ClusterIndex, const FParams& Params,
+		TArray<FPlaneRect>& OutRects, TArray<FPlanePoly>& OutPolys);
+
+	FConvexPrism PolyToPrism(const FPlanePoly& Poly, double Thickness, EThicknessMode Mode);
+
 	// Nearest kept plane to a point; -1 if farther than MaxDistance.
 	int32 FindClusterNearPoint(const FPlaneSet& Set, const FVector& Point, double MaxDistance);
 
@@ -81,6 +118,13 @@ namespace SCF
 	void FlipRect(FPlaneRect& Rect);
 
 	FBoxResult RectToBox(const FPlaneRect& Rect, double Thickness, EThicknessMode Mode);
+
+	// ---- LOD agreement ----
+	// How much of a detected plane is also present in ANOTHER mesh (typically another LOD)?
+	// Samples the plane's triangles; a sample "agrees" if the other mesh has a triangle with a similar normal
+	// within Tolerance of it. Returns 0..1. OtherIdx must use the same winding convention as the plane set.
+	double PlaneCoverage(const FPlaneSet& Set, int32 ClusterIndex, const TArray<FVector>& OtherPos, const TArray<int32>& OtherIdx,
+		double Tolerance, double AngleToleranceDeg, int32 MaxSamples = 64);
 
 	// ---- picking helpers (viewport tool) ----
 	// Moller-Trumbore, double sided. Returns hit distance along D (D need not be normalised).

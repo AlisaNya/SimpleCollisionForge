@@ -1,19 +1,19 @@
 {
-	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "1.0",
-	"FriendlyName": "Simple Collision Forge",
-	"Description": "Editor tool: builds lightweight simplified collision (thin boxes on the mesh's planes) between 'simple' and 'complex', automatically or from vertex markers.",
-	"Category": "Editor",
-	"CreatedBy": "",
-	"CanContainContent": false,
-	"IsBetaVersion": true,
-	"Installed": false,
-	"Modules": [
-		{
-			"Name": "SimpleCollisionForge",
-			"Type": "Editor",
-			"LoadingPhase": "Default"
-		}
-	]
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0",
+  "FriendlyName": "Simple Collision Forge",
+  "Description": "Editor tool: builds lightweight simplified collision (thin boxes on the mesh's planes) between 'simple' and 'complex', automatically or from vertex markers.",
+  "Category": "Editor",
+  "CreatedBy": "",
+  "CanContainContent": false,
+  "IsBetaVersion": true,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "SimpleCollisionForge",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
+    }
+  ]
 }
