@@ -256,6 +256,18 @@ Boxes are written to the mesh's `UBodySetup` and named:
 
 Every operation is wrapped in an editor transaction (**Ctrl+Z** works).
 
+## Preview viewport
+
+The tool window has its own 3D preview on the left (reachable from the Static Mesh Editor toolbar button as before). It shows the Target Mesh and draws, as lines and points (no actors, no meshes), what the current settings would build:
+
+- coloured outlines = planned boxes and triangles / convex slabs per plane, red = excluded planes;
+- **click** a vertex = marker (orange); 3 or more markers give one box (shown in magenta before you create it);
+- **Shift + click** picks a whole plane, **Ctrl + click** excludes or includes a planned plane;
+- drag = orbit the camera, mouse wheel = zoom, RMB / Alt as in any viewport;
+- buttons above the preview (and the keys Enter, A, Backspace, C, P, R): *Create picked*, *Create all*, *Undo*, *Clear*, *Preview on/off*, *Refresh*, *Show collision*, *Focus*.
+
+The preview follows the `Target Mesh` setting and is re-analysed when you change a setting. After using the buttons on the right (Generate, Remove...), press *Refresh* and *Show collision* to see the result.
+
 ## LODs
 
 ### One mesh with several LODs
@@ -351,6 +363,7 @@ SimpleCollisionForge/
 │       ├── SCFSettings.h|cpp              settings object and presets
 │       ├── SCFMarkerActor.h|cpp           editor-only marker actor
 │       ├── SCFLODChain.h|cpp              LOD lookup by name, folder batch
+│       ├── SCFPreviewViewport.h|cpp       own 3D preview viewport of the tool window
 │       ├── SCFPickMode.h|cpp              viewport pick mode (isolated)
 │       └── SimpleCollisionForgeModule.cpp menus, tool window
 └── Tests/
