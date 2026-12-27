@@ -7,7 +7,7 @@
 
 **Плагин для редактора Unreal Engine, который строит лёгкую упрощённую коллизию для Static Mesh: тонкие боксы на собственных плоскостях меша. Это «золотая середина» между «простой» и «комплексной» коллизией движка.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: FAB](https://img.shields.io/badge/License-FAB-Standart-orange.svg)](LICENSE)
 ![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6%20%E2%80%93%205.9-black)
 ![Type](https://img.shields.io/badge/module-Editor%20only-informational)
 
@@ -384,4 +384,6 @@ Issue и pull request приветствуются. Сообщая об ошиб
 
 ## Лицензия
 
-[MIT](LICENSE). Свободное использование, изменение и распространение, в том числе в коммерческих проектах, при сохранении уведомления об авторских правах.
+> **License Notice**  
+> This project is distributed **only** through [Fab](https://www.fab.com) and is licensed under the **Fab Standard License**.  
+> It is **not** open source. See the [`LICENSE`](LICENSE) file for details.
