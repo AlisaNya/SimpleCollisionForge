@@ -7,7 +7,7 @@
 
 **An Unreal Engine editor plugin that builds lightweight simplified collision for a Static Mesh: thin boxes laid on the mesh's own planes. It sits between the engine's "simple" and "complex" collision.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-FAB-Standart-yellow.svg)](LICENSE)
 ![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6%20%E2%80%93%205.9-black)
 ![Type](https://img.shields.io/badge/module-Editor%20only-informational)
 
