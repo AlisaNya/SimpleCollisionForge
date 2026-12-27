@@ -384,4 +384,6 @@ For geometry changes, extend `Tests/CoreTest.cpp` and keep `Tests/run_core_test.
 
 ## License
 
-[MIT](LICENSE). Free to use, modify and distribute, including in commercial projects, with the copyright notice retained.
+> **License Notice**  
+> This project is distributed **only** through [Fab](https://www.fab.com) and is licensed under the **Fab Standard License**.  
+> It is **not** open source. See the [`LICENSE`](LICENSE) file for details.
