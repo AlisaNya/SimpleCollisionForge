@@ -3,6 +3,7 @@
 
 #include "SCFEditorUtils.h"
 #include "SCFSettings.h"
+#include "SCFPreviewViewport.h"
 #include "SCFPickMode.h"            // SCF_PICKMODE
 #include "EditorModeManager.h"       // SCF_PICKMODE
 
@@ -15,6 +16,7 @@
 #include "ToolMenus.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SSplitter.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
@@ -53,6 +55,7 @@ public:
 		{
 			Window->RequestDestroyWindow();
 		}
+		ViewportWidget.Reset();
 		Window.Reset();
 		DetailsView.Reset();
 	}
@@ -171,16 +174,17 @@ private:
 		DetailsView = PropertyModule.CreateDetailView(Args);
 		DetailsView->SetObject(Settings);
 
-		auto MakeButton = [Settings](const FString& Label, const FString& Tip, void (USCFToolSettings::*Fn)()) -> TSharedRef<SWidget>
+		auto MakeButton = [this, Settings](const FString& Label, const FString& Tip, void (USCFToolSettings::*Fn)()) -> TSharedRef<SWidget>
 		{
 			return SNew(SButton)
 				.HAlign(HAlign_Center)
 				.Text(FText::FromString(Label))
 				.ToolTipText(FText::FromString(Tip))
-				.OnClicked_Lambda([Settings, Fn, Label]()
+				.OnClicked_Lambda([this, Settings, Fn, Label]()
 				{
 					UE_LOG(LogSCFModule, Log, TEXT("Button pressed: %s"), *Label);
 					(Settings->*Fn)();
+					if (DetailsView.IsValid()) { DetailsView->ForceRefresh(); }
 					return FReply::Handled();
 				});
 		};
@@ -207,6 +211,22 @@ private:
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f)
 			[
+				SNew(STextBlock).Text(LOCTEXT("ChainHdr", "LOD chain / batch (separate meshes per LOD)"))
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 2.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Find LODs by name"), TEXT("Look for Name_LOD0, Name_LOD1... next to the Target Mesh."), &USCFToolSettings::FindLODsByName) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Generate for LOD chain"), TEXT("Build collision for every mesh in 'LOD Meshes' (found automatically if empty)."), &USCFToolSettings::GenerateForLODChain) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 2.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Run on folder"), TEXT("Process 'Batch Folder' according to 'Batch Mode'."), &USCFToolSettings::RunOnFolder) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ MakeButton(TEXT("Run on Content Browser selection"), TEXT("Process the selected folders / meshes according to 'Batch Mode'."), &USCFToolSettings::RunOnContentBrowserSelection) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 6.f, 6.f, 2.f)
+			[
 				SNew(STextBlock).Text(LOCTEXT("MarkerHdr", "Markers (select the mesh actor in the level)"))
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(6.f, 2.f)
@@ -227,13 +247,62 @@ private:
 				DetailsView.ToSharedRef()
 			];
 
+		// own 3D preview (left) + settings and buttons (right)
+		ViewportWidget = SNew(SSCFPreviewViewport);
+		DetailsView->OnFinishedChangingProperties().AddLambda([this](const FPropertyChangedEvent&)
+		{
+			if (ViewportWidget.IsValid() && ViewportWidget->GetPreviewClient().IsValid()) { ViewportWidget->GetPreviewClient()->Rebuild(); }
+		});
+
+		auto ViewBtn = [this](const FString& Label, const FString& Tip, void (FSCFPreviewClient::*Fn)()) -> TSharedRef<SWidget>
+		{
+			return SNew(SButton)
+				.HAlign(HAlign_Center)
+				.Text(FText::FromString(Label))
+				.ToolTipText(FText::FromString(Tip))
+				.OnClicked_Lambda([this, Fn]()
+				{
+					if (ViewportWidget.IsValid() && ViewportWidget->GetPreviewClient().IsValid())
+					{
+						(ViewportWidget->GetPreviewClient().Get()->*Fn)();
+					}
+					return FReply::Handled();
+				});
+		};
+
+		const TSharedRef<SWidget> Left =
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(4.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Create picked (Enter)"), TEXT("3+ markers -> one box; picked planes -> boxes / triangles."), &FSCFPreviewClient::CommitPicks) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Create all (A)"), TEXT("Build everything shown in the preview that is not excluded (red)."), &FSCFPreviewClient::AutoAll) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Undo (Backspace)"), TEXT("Remove the last marker / picked plane."), &FSCFPreviewClient::UndoLast) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Clear (C)"), TEXT("Remove all markers and picked planes."), &FSCFPreviewClient::ClearPicks) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(4.f, 0.f, 4.f, 4.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Preview on/off (P)"), TEXT("Show or hide the planned shapes."), &FSCFPreviewClient::TogglePreview) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Refresh (R)"), TEXT("Re-analyse the mesh with the current settings."), &FSCFPreviewClient::Rebuild) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Show collision"), TEXT("Show / hide the mesh's current collision in the preview."), &FSCFPreviewClient::ToggleCollisionView) ]
+				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(2.f)[ ViewBtn(TEXT("Focus"), TEXT("Frame the mesh."), &FSCFPreviewClient::FocusMesh) ]
+			]
+			+ SVerticalBox::Slot().FillHeight(1.f)
+			[
+				ViewportWidget.ToSharedRef()
+			];
+
 		Window = SNew(SWindow)
 			.Title(LOCTEXT("WindowTitle", "Simple Collision Forge"))
-			.ClientSize(FVector2D(520.0, 800.0))
-			.SupportsMaximize(false)
+			.ClientSize(FVector2D(1400.0, 850.0))
+			.SupportsMaximize(true)
 			.SupportsMinimize(true)
 			[
-				Content
+				SNew(SSplitter)
+				.Orientation(Orient_Horizontal)
+				+ SSplitter::Slot().Value(0.62f)[ Left ]
+				+ SSplitter::Slot().Value(0.38f)[ Content ]
 			];
 		Window->SetOnWindowClosed(FOnWindowClosed::CreateRaw(this, &FSimpleCollisionForgeModule::OnWindowClosed));
 		FSlateApplication::Get().AddWindow(Window.ToSharedRef());
@@ -257,12 +326,14 @@ private:
 
 	void OnWindowClosed(const TSharedRef<SWindow>&)
 	{
+		ViewportWidget.Reset();
 		Window.Reset();
 		DetailsView.Reset();
 	}
 
 	TSharedPtr<SWindow> Window;
 	TSharedPtr<IDetailsView> DetailsView;
+	TSharedPtr<SSCFPreviewViewport> ViewportWidget;
 };
 
 IMPLEMENT_MODULE(FSimpleCollisionForgeModule, SimpleCollisionForge)

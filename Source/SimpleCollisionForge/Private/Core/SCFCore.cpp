@@ -559,6 +559,391 @@ void BuildRects(const FPlaneSet& S, int32 ClusterIndex, const FParams& P, TArray
 	}
 }
 
+namespace
+{
+	struct FPiece
+	{
+		TArray<int32> V;   // welded vertex ids, counter-clockwise in the plane frame
+		bool bAlive = true;
+	};
+
+	struct FShapeOut
+	{
+		bool bRect = true;
+		FPlaneRect Rect;
+		FPlanePoly Poly;
+		double Area = 0.0;
+	};
+
+	double PolyArea2(const TArray<FVec2>& H)
+	{
+		double A = 0.0;
+		for (int32 i = 0; i < H.Num(); ++i)
+		{
+			const FVec2& a = H[i];
+			const FVec2& b = H[(i + 1) % H.Num()];
+			A += a.X * b.Y - b.X * a.Y;
+		}
+		return 0.5 * A;
+	}
+
+	// left turn or (nearly) straight at B when going A -> B -> C
+	bool ConvexAt(const FVec2& A, const FVec2& B, const FVec2& C)
+	{
+		const double L1 = FMath::Sqrt((B.X - A.X) * (B.X - A.X) + (B.Y - A.Y) * (B.Y - A.Y));
+		const double L2 = FMath::Sqrt((C.X - B.X) * (C.X - B.X) + (C.Y - B.Y) * (C.Y - B.Y));
+		return Cross2(A, B, C) >= -0.01 * L1 * L2;
+	}
+
+	// Drop the corner whose removal loses the least area; a convex polygon stays convex.
+	void SimplifyConvex(TArray<FVec2>& H, int32 MaxVerts)
+	{
+		const int32 Limit = FMath::Max(3, MaxVerts);
+		while (H.Num() > Limit)
+		{
+			int32 Best = 0;
+			double BestA = 1e300;
+			for (int32 i = 0; i < H.Num(); ++i)
+			{
+				const double Tri = FMath::Abs(Cross2(H[(i + H.Num() - 1) % H.Num()], H[i], H[(i + 1) % H.Num()]));
+				if (Tri < BestA) { BestA = Tri; Best = i; }
+			}
+			H.RemoveAt(Best);
+		}
+	}
+
+	void RemoveCollinear(TArray<FVec2>& H)
+	{
+		bool bChanged = true;
+		while (bChanged && H.Num() > 3)
+		{
+			bChanged = false;
+			for (int32 i = 0; i < H.Num() && H.Num() > 3; ++i)
+			{
+				const FVec2& a = H[(i + H.Num() - 1) % H.Num()];
+				const FVec2& b = H[i];
+				const FVec2& c = H[(i + 1) % H.Num()];
+				const double L1 = FMath::Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+				const double L2 = FMath::Sqrt((c.X - b.X) * (c.X - b.X) + (c.Y - b.Y) * (c.Y - b.Y));
+				if (FMath::Abs(Cross2(a, b, c)) <= 1e-3 * L1 * L2 || L1 < 1e-9 || L2 < 1e-9)
+				{
+					H.RemoveAt(i);
+					bChanged = true;
+					break;
+				}
+			}
+		}
+	}
+
+	uint64 EdgeKey64(int32 A, int32 B) { return ((uint64)(uint32)A << 32) | (uint64)(uint32)B; }
+
+	// Merge convex polygons PA (edge a->b at index i) and PB (edge b->a at index j) if the union stays convex.
+	bool TryMerge(const TArray<int32>& PA, int32 i, const TArray<int32>& PB, int32 j, const TMap<int32, FVec2>& P2, TArray<int32>& Out)
+	{
+		const int32 nA = PA.Num();
+		const int32 nB = PB.Num();
+		Out.Reset();
+		for (int32 k = 1; k <= nA; ++k) { Out.Add(PA[(i + k) % nA]); }
+		for (int32 k = 2; k <= nB - 1; ++k) { Out.Add(PB[(j + k) % nB]); }
+		TSet<int32> Uniq;
+		for (const int32 V : Out) { bool bAlready = false; Uniq.Add(V, &bAlready); if (bAlready) { return false; } }
+
+		const int32 a = PA[i];
+		const int32 b = PA[(i + 1) % nA];
+		const FVec2& Pa = P2.FindChecked(a);
+		const FVec2& Pb = P2.FindChecked(b);
+		if (!ConvexAt(P2.FindChecked(PA[(i + nA - 1) % nA]), Pa, P2.FindChecked(PB[(j + 2) % nB]))) { return false; }
+		if (!ConvexAt(P2.FindChecked(PB[(j + nB - 1) % nB]), Pb, P2.FindChecked(PA[(i + 2) % nA]))) { return false; }
+		return true;
+	}
+}
+
+namespace
+{
+	// Sutherland-Hodgman against one half-plane (keeps the side where dot(p - Pt, N) >= 0 when bKeepPositive)
+	void ClipHalf(const TArray<FVec2>& In, const FVec2& Pt, const FVec2& N, bool bKeepPositive, TArray<FVec2>& Out)
+	{
+		Out.Reset();
+		auto Dist = [&](const FVec2& Q) { const double d = (Q.X - Pt.X) * N.X + (Q.Y - Pt.Y) * N.Y; return bKeepPositive ? d : -d; };
+		for (int32 i = 0; i < In.Num(); ++i)
+		{
+			const FVec2& A = In[i];
+			const FVec2& B = In[(i + 1) % In.Num()];
+			const double da = Dist(A), db = Dist(B);
+			if (da >= 0.0) { Out.Add(A); }
+			if ((da >= 0.0) != (db >= 0.0))
+			{
+				const double t = da / (da - db);
+				FVec2 X;
+				X.X = A.X + (B.X - A.X) * t;
+				X.Y = A.Y + (B.Y - A.Y) * t;
+				Out.Add(X);
+			}
+		}
+	}
+
+	// Split a convex polygon until its oriented extent is <= MaxSize everywhere.
+	void SplitConvex(const TArray<FVec2>& Poly, double MaxSize, int32 Depth, TArray<TArray<FVec2>>& Out)
+	{
+		if (Poly.Num() < 3) { return; }
+		TArray<FVec2> Tmp = Poly, Hull;
+		ConvexHull(Tmp, Hull);
+		FVec2 Dir;
+		if (Depth >= 6 || Hull.Num() < 3 || !MinAreaRect(Hull, Dir)) { Out.Add(Poly); return; }
+		double MinA = 1e300, MaxA = -1e300, MinB = 1e300, MaxB = -1e300;
+		for (const FVec2& Q : Poly)
+		{
+			const double a = Q.X * Dir.X + Q.Y * Dir.Y;
+			const double b = -Q.X * Dir.Y + Q.Y * Dir.X;
+			MinA = FMath::Min(MinA, a); MaxA = FMath::Max(MaxA, a);
+			MinB = FMath::Min(MinB, b); MaxB = FMath::Max(MaxB, b);
+		}
+		const double LenA = MaxA - MinA, LenB = MaxB - MinB;
+		if (LenA <= MaxSize && LenB <= MaxSize) { Out.Add(Poly); return; }
+		FVec2 N, Pt;
+		if (LenA >= LenB)
+		{
+			N.X = Dir.X; N.Y = Dir.Y;
+			const double M = 0.5 * (MinA + MaxA);
+			Pt.X = Dir.X * M; Pt.Y = Dir.Y * M;
+		}
+		else
+		{
+			N.X = -Dir.Y; N.Y = Dir.X;
+			const double M = 0.5 * (MinB + MaxB);
+			Pt.X = -Dir.Y * M; Pt.Y = Dir.X * M;
+		}
+		TArray<FVec2> L, R;
+		ClipHalf(Poly, Pt, N, true, L);
+		ClipHalf(Poly, Pt, N, false, R);
+		SplitConvex(L, MaxSize, Depth + 1, Out);
+		SplitConvex(R, MaxSize, Depth + 1, Out);
+	}
+
+	void SplitRect(const FPlaneRect& R, double MaxSize, TArray<FPlaneRect>& Out)
+	{
+		const int32 NU = FMath::Clamp((int32)FMath::CeilToInt(2.0 * R.HalfU / MaxSize), 1, 16);
+		const int32 NV = FMath::Clamp((int32)FMath::CeilToInt(2.0 * R.HalfV / MaxSize), 1, 16);
+		for (int32 j = 0; j < NV; ++j)
+		{
+			for (int32 i = 0; i < NU; ++i)
+			{
+				FPlaneRect Sub = R;
+				Sub.HalfU = R.HalfU / NU;
+				Sub.HalfV = R.HalfV / NV;
+				Sub.Center = R.Center + R.AxisU * (-R.HalfU + (2.0 * i + 1.0) * Sub.HalfU) + R.AxisV * (-R.HalfV + (2.0 * j + 1.0) * Sub.HalfV);
+				Out.Add(Sub);
+			}
+		}
+	}
+}
+
+void BuildShapes(const FPlaneSet& S, int32 ClusterIndex, const FParams& P,
+	TArray<FPlaneRect>& OutRects, TArray<FPlanePoly>& OutPolys)
+{
+	if (ClusterIndex < 0 || ClusterIndex >= S.Clusters.Num()) { return; }
+	const FCluster& C = S.Clusters[ClusterIndex];
+
+	auto EmitRects = [&](const TArray<FPlaneRect>& In)
+	{
+		for (const FPlaneRect& R : In)
+		{
+			if (P.MaxShapeSize > 1.0) { SplitRect(R, P.MaxShapeSize, OutRects); } else { OutRects.Add(R); }
+		}
+	};
+
+	if (P.ShapeMode == EShapeMode::Boxes || C.Triangles.Num() > 6000)
+	{
+		TArray<FPlaneRect> A;
+		BuildRects(S, ClusterIndex, P, A);
+		EmitRects(A);
+		return;
+	}
+
+	// convex pieces of the plane's own triangles (Hertel-Mehlhorn)
+	const FVector U0 = PerpTo(C.Normal);
+	const FVector V0 = Cross(C.Normal, U0);
+	TMap<int32, FVec2> P2;
+	TArray<FPiece> Pieces;
+	for (const int32 T : C.Triangles)
+	{
+		int32 Id[3];
+		for (int32 k = 0; k < 3; ++k)
+		{
+			Id[k] = S.Indices[T * 3 + k];
+			if (!P2.Contains(Id[k]))
+			{
+				FVec2 Q;
+				Q.X = Dot(S.Positions[Id[k]], U0);
+				Q.Y = Dot(S.Positions[Id[k]], V0);
+				P2.Add(Id[k], Q);
+			}
+		}
+		const double Cr = Cross2(P2.FindChecked(Id[0]), P2.FindChecked(Id[1]), P2.FindChecked(Id[2]));
+		if (FMath::Abs(Cr) < 1e-9) { continue; }
+		if (Cr < 0.0) { Swap(Id[1], Id[2]); }
+		FPiece Pc;
+		Pc.V.Add(Id[0]);
+		Pc.V.Add(Id[1]);
+		Pc.V.Add(Id[2]);
+		Pieces.Add(MoveTemp(Pc));
+	}
+
+	for (int32 Pass = 0; Pass < 64; ++Pass)
+	{
+		TMap<uint64, TPair<int32, int32>> Edges; // directed edge -> (piece, index)
+		for (int32 p = 0; p < Pieces.Num(); ++p)
+		{
+			if (!Pieces[p].bAlive) { continue; }
+			const TArray<int32>& V = Pieces[p].V;
+			for (int32 i = 0; i < V.Num(); ++i) { Edges.Add(EdgeKey64(V[i], V[(i + 1) % V.Num()]), TPair<int32, int32>(p, i)); }
+		}
+		TArray<uint8> Touched;
+		Touched.SetNumZeroed(Pieces.Num());
+		bool bChanged = false;
+		for (int32 p = 0; p < Pieces.Num(); ++p)
+		{
+			if (!Pieces[p].bAlive || Touched[p]) { continue; }
+			const int32 nV = Pieces[p].V.Num();
+			for (int32 i = 0; i < nV; ++i)
+			{
+				const TPair<int32, int32>* Opp = Edges.Find(EdgeKey64(Pieces[p].V[(i + 1) % nV], Pieces[p].V[i]));
+				if (!Opp) { continue; }
+				const int32 q = Opp->Key;
+				if (q == p || !Pieces[q].bAlive || Touched[q]) { continue; }
+				TArray<int32> Merged;
+				if (TryMerge(Pieces[p].V, i, Pieces[q].V, Opp->Value, P2, Merged))
+				{
+					Pieces[p].V = MoveTemp(Merged);
+					Pieces[q].bAlive = false;
+					Touched[p] = 1;
+					Touched[q] = 1;
+					bChanged = true;
+					break;
+				}
+			}
+		}
+		if (!bChanged) { break; }
+	}
+
+	const bool bTriangles = P.ShapeMode == EShapeMode::Triangles;
+	TArray<FShapeOut> Shapes;
+
+	auto AddPoly = [&](const TArray<FVec2>& Poly)
+	{
+		const double Area = PolyArea2(Poly);
+		if (Area < P.MinPlaneArea * 0.25) { return; }
+		FShapeOut Out;
+		Out.bRect = false;
+		Out.Area = Area;
+		Out.Poly.Normal = C.Normal;
+		Out.Poly.ClusterIndex = ClusterIndex;
+		for (const FVec2& Q : Poly) { Out.Poly.Verts.Add(C.Normal * C.PlaneOffset + U0 * Q.X + V0 * Q.Y); }
+		Shapes.Add(MoveTemp(Out));
+	};
+
+	for (const FPiece& Pc : Pieces)
+	{
+		if (!Pc.bAlive) { continue; }
+		TArray<FVec2> Poly;
+		for (const int32 V : Pc.V) { Poly.Add(P2.FindChecked(V)); }
+		RemoveCollinear(Poly);
+		if (Poly.Num() < 3) { continue; }
+		const double Area = PolyArea2(Poly);
+		if (Area < P.MinPlaneArea * 0.25) { continue; }
+
+		TArray<FVector> Pts3;
+		for (const FVec2& Q : Poly) { Pts3.Add(C.Normal * C.PlaneOffset + U0 * Q.X + V0 * Q.Y); }
+		FVector U, V;
+		double MinU, MaxU, MinV, MaxV;
+		const bool bFit = FitRectInPlane(Pts3, C.Normal, U, V, MinU, MaxU, MinV, MaxV);
+		const double W = MaxU - MinU, Hh = MaxV - MinV;
+
+		if (bFit && Area / (W * Hh) >= 0.95 && (P.ShapeMode == EShapeMode::Convex || P.bMergeTrianglesToBoxes))
+		{
+			if (FMath::Min(W, Hh) < P.MinRectSize) { continue; }
+			FShapeOut Out;
+			Out.bRect = true;
+			Out.Area = Area;
+			Out.Rect.AxisU = U;
+			Out.Rect.AxisV = V;
+			Out.Rect.Normal = C.Normal;
+			Out.Rect.HalfU = 0.5 * W;
+			Out.Rect.HalfV = 0.5 * Hh;
+			Out.Rect.Center = C.Normal * C.PlaneOffset + U * (0.5 * (MinU + MaxU)) + V * (0.5 * (MinV + MaxV));
+			Out.Rect.ClusterIndex = ClusterIndex;
+			Shapes.Add(MoveTemp(Out));
+			continue;
+		}
+
+		SimplifyConvex(Poly, P.MaxHullVertices);
+		if (bTriangles)
+		{
+			for (int32 i = 1; i + 1 < Poly.Num(); ++i)
+			{
+				TArray<FVec2> Tri;
+				Tri.Add(Poly[0]); Tri.Add(Poly[i]); Tri.Add(Poly[i + 1]);
+				AddPoly(Tri);
+			}
+		}
+		else
+		{
+			AddPoly(Poly);
+		}
+	}
+
+	Shapes.Sort([](const FShapeOut& A, const FShapeOut& B) { return A.Area > B.Area; });
+	const int32 Cap = FMath::Max(1, P.MaxShapesPerPlane);
+	if (Shapes.Num() > Cap) { Shapes.SetNum(Cap); }
+
+	for (FShapeOut& Sh : Shapes)
+	{
+		if (Sh.bRect)
+		{
+			TArray<FPlaneRect> One;
+			One.Add(Sh.Rect);
+			EmitRects(One);
+			continue;
+		}
+		if (P.MaxShapeSize > 1.0)
+		{
+			TArray<FVec2> Poly2;
+			for (const FVector& Vtx : Sh.Poly.Verts) { FVec2 Q; Q.X = Dot(Vtx, U0); Q.Y = Dot(Vtx, V0); Poly2.Add(Q); }
+			TArray<TArray<FVec2>> Parts;
+			SplitConvex(Poly2, P.MaxShapeSize, 0, Parts);
+			for (const TArray<FVec2>& Part : Parts)
+			{
+				if (PolyArea2(Part) < P.MinPlaneArea * 0.05) { continue; }
+				FPlanePoly Pp;
+				Pp.Normal = C.Normal;
+				Pp.ClusterIndex = ClusterIndex;
+				for (const FVec2& Q : Part) { Pp.Verts.Add(C.Normal * C.PlaneOffset + U0 * Q.X + V0 * Q.Y); }
+				OutPolys.Add(MoveTemp(Pp));
+			}
+		}
+		else
+		{
+			OutPolys.Add(MoveTemp(Sh.Poly));
+		}
+	}
+}
+
+FConvexPrism PolyToPrism(const FPlanePoly& Poly, double Thickness, EThicknessMode Mode)
+{
+	const double T = FMath::Max(Thickness, 0.1);
+	double Lo = 0.0, Hi = 0.0; // offsets along the normal
+	switch (Mode)
+	{
+	case EThicknessMode::Behind:  Lo = -T; Hi = 0.0; break;
+	case EThicknessMode::InFront: Lo = 0.0; Hi = T; break;
+	default:                      Lo = -0.5 * T; Hi = 0.5 * T; break;
+	}
+	FConvexPrism Out;
+	for (const FVector& Vtx : Poly.Verts) { Out.Verts.Add(Vtx + Poly.Normal * Lo); }
+	for (const FVector& Vtx : Poly.Verts) { Out.Verts.Add(Vtx + Poly.Normal * Hi); }
+	return Out;
+}
+
 int32 FindClusterNearPoint(const FPlaneSet& S, const FVector& Pt, double MaxDistance)
 {
 	double Best = MaxDistance;
@@ -697,5 +1082,51 @@ int32 PickTriangle(const FPlaneSet& S, const FVector& O, const FVector& D, doubl
 	}
 	OutT = BestT;
 	return Best;
+}
+
+double PlaneCoverage(const FPlaneSet& S, int32 ClusterIndex, const TArray<FVector>& OtherPos, const TArray<int32>& OtherIdx,
+	double Tolerance, double AngleToleranceDeg, int32 MaxSamples)
+{
+	if (ClusterIndex < 0 || ClusterIndex >= S.Clusters.Num()) { return 0.0; }
+	const FCluster& C = S.Clusters[ClusterIndex];
+	const double CosTol = FMath::Cos(FMath::DegreesToRadians(AngleToleranceDeg));
+
+	struct FTri { FVector A, B, C; };
+	TArray<FTri> Cands;
+	const int32 NumTris = OtherIdx.Num() / 3;
+	for (int32 t = 0; t < NumTris; ++t)
+	{
+		const FVector& A = OtherPos[OtherIdx[t * 3]];
+		const FVector& B = OtherPos[OtherIdx[t * 3 + 1]];
+		const FVector& Cc = OtherPos[OtherIdx[t * 3 + 2]];
+		const FVector Cr = Cross(B - A, Cc - A);
+		const double Len = Cr.Size();
+		if (Len < 1e-6) { continue; }
+		if (Dot(Cr / Len, C.Normal) < CosTol) { continue; }
+		const FVector Cen = (A + B + Cc) / 3.0;
+		if (FMath::Abs(Dot(C.Normal, Cen) - C.PlaneOffset) > Tolerance + 1e-3) { continue; }
+		FTri T;
+		T.A = A; T.B = B; T.C = Cc;
+		Cands.Add(T);
+	}
+
+	const int32 N = C.Triangles.Num();
+	if (N == 0) { return 0.0; }
+	const int32 Samples = FMath::Min(N, FMath::Max(MaxSamples, 1));
+	int32 Hits = 0;
+	for (int32 s = 0; s < Samples; ++s)
+	{
+		const int32 T = C.Triangles[(int32)((int64)s * N / Samples)];
+		const FVector P = (S.Positions[S.Indices[T * 3]] + S.Positions[S.Indices[T * 3 + 1]] + S.Positions[S.Indices[T * 3 + 2]]) / 3.0;
+		for (int32 k = 0; k < Cands.Num(); ++k)
+		{
+			if ((ClosestPtTri(P, Cands[k].A, Cands[k].B, Cands[k].C) - P).Size() <= Tolerance)
+			{
+				++Hits;
+				break;
+			}
+		}
+	}
+	return (double)Hits / (double)Samples;
 }
 }

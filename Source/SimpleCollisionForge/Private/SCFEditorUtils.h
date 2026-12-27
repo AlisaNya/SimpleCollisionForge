@@ -11,7 +11,8 @@ struct FSCFResult
 {
 	bool bOk = false;
 	int32 Planes = 0;
-	int32 Boxes = 0;
+	int32 Boxes = 0;   // all shapes added (boxes + convex prisms)
+	int32 Convex = 0;  // of which convex prisms
 	FString Message;
 };
 
@@ -25,6 +26,16 @@ namespace SCFEditorUtils
 
 	// ---- shared building blocks (used by the buttons and by the viewport pick mode) ----
 	bool ExtractMeshForTool(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError);
+
+	/** The LOD that will really be analysed for a requested Source LOD (-1 = mesh's LOD For Collision). */
+	int32 ResolveSourceLOD(UStaticMesh* Mesh, int32 RequestedLOD);
+
+	/**
+	 * With SourceLOD = -1: planes of PrimaryLOD that are not confirmed by every other LOD.
+	 * Writes a per-plane report to the log. Empty result when the mode is off or the mesh has one LOD.
+	 */
+	void FindLODDisagreements(UStaticMesh* Mesh, int32 PrimaryLOD, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+		const USCFToolSettings& S, TArray<int32>& OutRejected);
 
 	/** First selected (non-marker) actor's static mesh component, or null. */
 	UStaticMeshComponent* GetSelectedMeshComponent();

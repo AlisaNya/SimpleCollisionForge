@@ -23,6 +23,8 @@ public class SimpleCollisionForge : ModuleRules
 			"InteractiveToolsFramework",
 			"ToolMenus",
 			"ContentBrowser",
+			"AssetRegistry",
+			"AssetTools",
 			"PropertyEditor",
 			"MeshDescription",
 			"StaticMeshDescription"
