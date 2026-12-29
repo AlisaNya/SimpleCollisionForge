@@ -7,7 +7,7 @@
 
 **Плагин для редактора Unreal Engine, который строит лёгкую упрощённую коллизию для Static Mesh: тонкие боксы на собственных плоскостях меша. Это «золотая середина» между «простой» и «комплексной» коллизией движка.**
 
-[![License: FAB](https://img.shields.io/badge/License-FAB-Standart-orange.svg)](LICENSE)
+[![License: FAB](https://img.shields.io/badge/License-FAB-orange.svg)](LICENSE)
 ![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6%20%E2%80%93%205.9-black)
 ![Type](https://img.shields.io/badge/module-Editor%20only-informational)
 
@@ -387,3 +387,12 @@ Issue и pull request приветствуются. Сообщая об ошиб
 > **License Notice**  
 > This project is distributed **only** through [Fab](https://www.fab.com) and is licensed under the **Fab Standard License**.  
 > It is **not** open source. See the [`LICENSE`](LICENSE) file for details.
+
+## Пресеты, лимит детализации, зоны (новое)
+
+- **Пресеты — файлы**: `<Project>/Config/SimpleCollisionForge/Presets/*.scfpreset` (строки `Свойство=Значение`). При первом запуске создаются пять: *1 Very rough, 2 Rough, 3 Balanced, 4 Precise, 5 Very precise*. Настрой значения, введи имя, нажми **Save preset**; выбор — из выпадающего списка. Delete удаляет файл.
+- **Лимит детализации**: *By count* (лимиты плоскостей/фигур) или *By density* (*Detail Density* = фигур на м² поверхности: каждая плоскость получает плотность × её площадь фигур, от крупных к мелким, поэтому детализация на м² везде одинаковая; плоскости, где не помещается и пол-фигуры, пропускаются; предохранитель 4096).
+- **Зоны**: боксы в локальных координатах меша со своими *Detail Density / Shape Mode / Fill ratio / Hull vertices*. Каждая плоскость, касающаяся зоны, строится с настройками зоны (целиком, а не только часть внутри). Создание: выбери 2+ вершины в превью и нажми **Zone from picks (Z)** или **Add zone**. Рисуются зелёным. Хранятся только в текущей сессии.
+- Режим **Convex only**: вообще без боксов, любая фигура (и прямоугольники) — выпуклый слэб.
+- **Превью**: кнопки видов (Front/Back/Left/Right/Top/Bottom), вращение (Turn / Tilt / Flip) и стрелка `<` / `>` для скрытия панели превью.
+- **Выделение**: при включённом *Follow Selection* целевой меш следует за выделенным актором в мире или мешем/папкой в Content Browser (побеждает последнее выделение; папка даёт первый меш по имени, для всей папки — *Run on Content Browser selection*).
