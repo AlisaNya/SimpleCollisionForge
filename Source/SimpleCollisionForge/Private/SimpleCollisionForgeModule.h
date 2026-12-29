@@ -1,4 +1,6 @@
-﻿#pragma once
+﻿// Copyright 2026 UnrealEssence. All Rights Reserved.
+
+#pragma once
 
 #include "CoreMinimal.h"
 #include "Modules/ModuleInterface.h"

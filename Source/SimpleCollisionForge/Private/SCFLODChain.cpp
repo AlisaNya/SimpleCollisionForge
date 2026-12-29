@@ -1,3 +1,5 @@
+// Copyright 2026 UnrealEssence. All Rights Reserved.
+
 #include "SCFLODChain.h"
 
 #include "SCFSettings.h"

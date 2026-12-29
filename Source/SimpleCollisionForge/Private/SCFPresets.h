@@ -1,6 +1,4 @@
-﻿
-
-// todo : mid + new 
+﻿// Copyright 2026 UnrealEssence. All Rights Reserved.
 
 #pragma once
 

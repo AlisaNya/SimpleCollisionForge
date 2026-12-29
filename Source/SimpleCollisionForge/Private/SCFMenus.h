@@ -1,4 +1,4 @@
-﻿// todo : new3 
+﻿// Copyright 2026 UnrealEssence. All Rights Reserved.
 
 #pragma once
 
