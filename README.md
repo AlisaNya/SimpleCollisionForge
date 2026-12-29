@@ -7,7 +7,7 @@
 
 **An Unreal Engine editor plugin that builds lightweight simplified collision for a Static Mesh: thin boxes laid on the mesh's own planes. It sits between the engine's "simple" and "complex" collision.**
 
-[![License: FAB-Standart](https://img.shields.io/badge/License-FAB-Standart-orange.svg)](LICENSE)
+[![License: FAB](https://img.shields.io/badge/License-FAB-orange.svg)](LICENSE)
 ![Unreal Engine](https://img.shields.io/badge/Unreal%20Engine-5.6%20%E2%80%93%205.9-black)
 ![Type](https://img.shields.io/badge/module-Editor%20only-informational)
 
@@ -387,3 +387,13 @@ For geometry changes, extend `Tests/CoreTest.cpp` and keep `Tests/run_core_test.
 > **License Notice**  
 > This project is distributed **only** through [Fab](https://www.fab.com) and is licensed under the **Fab Standard License**.  
 > It is **not** open source. See the [`LICENSE`](LICENSE) file for details.
+
+
+## Presets, detail limit, zones (new)
+
+- **Presets are files**: `<Project>/Config/SimpleCollisionForge/Presets/*.scfpreset` (plain `Property=Value` lines). Five defaults are created on first start: *1 Very rough, 2 Rough, 3 Balanced, 4 Precise, 5 Very precise*. Tune the values, type a name, press **Save preset**; pick any preset from the drop-down. Delete removes the file.
+- **Detail limit**: *By count* (plane / shape limits) or *By density* (*Detail Density* = shapes per m² of surface: each plane gets density × its area shapes, largest pieces first, so detail per m² is the same everywhere; planes too small for half a shape are skipped; safety cap 4096).
+- **Zones**: boxes in mesh-local space with their own *Detail Density / Shape Mode / Fill ratio / Hull vertices*. Every plane that touches a zone is built with the zone's settings (the whole plane, not only the part inside). Create from the preview: pick 2+ vertices, press **Zone from picks (Z)**, or use **Add zone**. Zones are drawn green. They are kept for the session only (not saved to disk).
+- **Convex only** shape mode: no boxes at all; every shape (rectangles too) is a convex slab.
+- **Preview**: view buttons (Front/Back/Left/Right/Top/Bottom), orbit buttons (turn / tilt / flip), and a `<` / `>` arrow to hide or show the preview panel.
+- **Selection**: with *Follow Selection* on, the Target Mesh follows the selected actor in the level or the mesh / folder selected in the Content Browser (the latest selection wins; a folder gives its first mesh by name, use *Run on Content Browser selection* for the whole folder).
