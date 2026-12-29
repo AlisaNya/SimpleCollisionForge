@@ -1,11 +1,11 @@
 {
   "FileVersion": 3,
   "Version": 1,
-  "VersionName": "1.0",
+  "VersionName": "1.0.0",
   "FriendlyName": "Simple Collision Forge",
   "Description": "Editor tool: builds lightweight simplified collision (thin boxes on the mesh's planes) between 'simple' and 'complex', automatically or from vertex markers.",
   "Category": "Editor",
-  "CreatedBy": "",
+  "CreatedBy": "UnrealEssence",
   "CanContainContent": false,
   "IsBetaVersion": true,
   "Installed": false,
@@ -13,7 +13,14 @@
     {
       "Name": "SimpleCollisionForge",
       "Type": "Editor",
-      "LoadingPhase": "Default"
+      "LoadingPhase": "Default",
+      "PlatformAllowList":  [
+        "Win64"
+      ]
     }
+  ],
+  "EngineVersion":  "5.9.0",
+  "SupportedTargetPlatforms":  [
+    "Win64"
   ]
 }

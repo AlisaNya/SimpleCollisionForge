@@ -2,9 +2,13 @@
 
 #include "SCFSettings.h"
 #include "SCFMarkerActor.h"
+#include "SCFLODChain.h"
 #include "Core/SCFCore.h"
 
+#include "AssetRegistry/AssetData.h"
 #include "Components/StaticMeshComponent.h"
+#include "ContentBrowserModule.h"
+#include "IContentBrowserSingleton.h"
 #include "Editor.h"
 #include "Engine/Selection.h"
 #include "Engine/StaticMesh.h"
@@ -416,42 +420,198 @@ namespace SCFEditorUtils
 		return R;
 	}
 
-	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
-		const SCF::FParams& P, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+	FSCFResult AddBoxesFromJobs(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<FSCFPlaneJob>& Jobs,
+		const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
 	{
 		FSCFResult R;
 		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
 
 		const SCF::EThicknessMode Mode = S.GetThicknessMode(S.ThicknessMode);
+		const int32 Cap = S.GetMaxTotalShapes();
 		TArray<SCF::FBoxResult> Boxes;
 		TArray<SCF::FConvexPrism> Prisms;
-		for (const int32 ci : ClusterIds)
+		bool bCapped = false;
+		for (const FSCFPlaneJob& J : Jobs)
 		{
 			TArray<SCF::FPlaneRect> Rects;
 			TArray<SCF::FPlanePoly> Polys;
-			SCF::BuildShapes(Set, ci, P, Rects, Polys);
+			SCF::BuildShapes(Set, J.Cluster, J.Params, Rects, Polys);
 			++R.Planes;
 			for (const SCF::FPlanePoly& Poly : Polys)
 			{
-				if (Boxes.Num() + Prisms.Num() >= S.MaxTotalBoxes) { break; }
+				if (Boxes.Num() + Prisms.Num() >= Cap) { bCapped = true; break; }
 				Prisms.Add(SCF::PolyToPrism(Poly, S.Thickness, Mode));
 			}
 			for (const SCF::FPlaneRect& Rect : Rects)
 			{
-				if (Boxes.Num() + Prisms.Num() >= S.MaxTotalBoxes) { break; }
+				if (Boxes.Num() + Prisms.Num() >= Cap) { bCapped = true; break; }
 				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, Mode));
 			}
 		}
 		if (Boxes.Num() == 0 && Prisms.Num() == 0)
 		{
-			R.Message = FString::Printf(TEXT("No shapes from %d plane(s) (filters too strict?)."), ClusterIds.Num());
+			R.Message = FString::Printf(TEXT("No shapes from %d plane(s) (filters too strict?)."), Jobs.Num());
 			return R;
 		}
 		R.Boxes = AddBoxes(Mesh, Boxes, NameTag, S, bAllowClean, &Prisms);
 		R.Convex = Prisms.Num();
 		R.bOk = R.Boxes > 0;
 		R.Message = FString::Printf(TEXT("%s: %d plane(s) -> %d box(es) + %d triangle/convex slab(s)."), *Mesh->GetName(), R.Planes, R.Boxes - R.Convex, R.Convex);
+		if (bCapped) { R.Message += FString::Printf(TEXT(" Shape cap (%d) reached - the rest was dropped."), Cap); }
 		return R;
+	}
+
+	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+		const SCF::FParams& P, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+	{
+		TArray<FSCFPlaneJob> Jobs;
+		for (const int32 ci : ClusterIds)
+		{
+			FSCFPlaneJob J;
+			J.Cluster = ci;
+			J.Params = P;
+			Jobs.Add(J);
+		}
+		return AddBoxesFromJobs(Mesh, Set, Jobs, S, NameTag, bAllowClean);
+	}
+
+	SCF::FParams MakeAnalysisParams(const USCFToolSettings& S)
+	{
+		SCF::FParams P = S.MakeParams();
+		for (const FSCFZone& Z : S.Zones)
+		{
+			if (Z.bEnabled) { P.MinPlaneArea = FMath::Min(P.MinPlaneArea, S.MakeZoneParams(Z).MinPlaneArea); }
+		}
+		P.MaxPlanes = 1000000; // the plane limit is applied in PlanJobs
+		return P;
+	}
+
+	int32 FindZoneForCluster(const SCF::FPlaneSet& Set, int32 ClusterIndex, const USCFToolSettings& S)
+	{
+		if (S.Zones.Num() == 0 || !Set.Clusters.IsValidIndex(ClusterIndex)) { return -1; }
+		const SCF::FCluster& C = Set.Clusters[ClusterIndex];
+		for (int32 zi = 0; zi < S.Zones.Num(); ++zi)
+		{
+			const FSCFZone& Z = S.Zones[zi];
+			if (!Z.bEnabled) { continue; }
+			const FBox ZoneBox(Z.Center - Z.Extent, Z.Center + Z.Extent);
+			for (const int32 T : C.Triangles)
+			{
+				const FVector& A = Set.Positions[Set.Indices[T * 3]];
+				const FVector& B = Set.Positions[Set.Indices[T * 3 + 1]];
+				const FVector& D = Set.Positions[Set.Indices[T * 3 + 2]];
+				FBox TriBox(A, A);
+				TriBox += B;
+				TriBox += D;
+				if (ZoneBox.Intersect(TriBox)) { return zi; }
+			}
+		}
+		return -1;
+	}
+
+	void PlanJobs(const SCF::FPlaneSet& Set, const USCFToolSettings& S, TArray<FSCFPlaneJob>& OutJobs)
+	{
+		OutJobs.Reset();
+		const SCF::FParams Global = S.MakeParams();
+		TArray<FSCFPlaneJob> ZoneJobs, GlobalJobs;
+		for (int32 ci = 0; ci < Set.Clusters.Num(); ++ci)
+		{
+			const SCF::FCluster& C = Set.Clusters[ci];
+			if (S.bSkipDownFacingPlanes && C.Normal.Z < -0.7) { continue; }
+			FSCFPlaneJob J;
+			J.Cluster = ci;
+			J.ZoneIndex = FindZoneForCluster(Set, ci, S);
+			J.Params = J.ZoneIndex >= 0 ? S.MakeZoneParams(S.Zones[J.ZoneIndex]) : Global;
+			if (C.Area < J.Params.MinPlaneArea) { continue; }
+			// density: the number of shapes of this plane follows its AREA (shapes per m2), largest pieces first
+			if (J.ZoneIndex >= 0) { USCFToolSettings::ApplyDensity(J.Params, S.Zones[J.ZoneIndex].DetailDensity, C.Area); }
+			else if (S.UsesDensity()) { USCFToolSettings::ApplyDensity(J.Params, S.DetailDensity, C.Area); }
+			(J.ZoneIndex >= 0 ? ZoneJobs : GlobalJobs).Add(J);
+		}
+		OutJobs = ZoneJobs;      // zone planes first so that a shape cap never removes the detail the user asked for
+		OutJobs.Append(GlobalJobs);
+		if (OutJobs.Num() > Global.MaxPlanes) { OutJobs.SetNum(Global.MaxPlanes); }
+	}
+
+	UStaticMesh* GetLevelSelectedMesh()
+	{
+		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+		if (!Sel) { return nullptr; }
+		for (FSelectionIterator It(*Sel); It; ++It)
+		{
+			AActor* A = Cast<AActor>(*It);
+			if (!A || Cast<ASCFMarkerActor>(A)) { continue; }
+			TArray<UStaticMeshComponent*> Comps;
+			A->GetComponents(Comps);
+			for (UStaticMeshComponent* C : Comps)
+			{
+				if (C && C->GetStaticMesh()) { return C->GetStaticMesh(); }
+			}
+		}
+		return nullptr;
+	}
+
+	namespace
+	{
+		FString BrowserSelectionKey()
+		{
+			FContentBrowserModule* CB = FModuleManager::GetModulePtr<FContentBrowserModule>("ContentBrowser");
+			if (!CB) { return FString(); }
+			TArray<FAssetData> Assets;
+			CB->Get().GetSelectedAssets(Assets);
+			FString Key;
+			for (const FAssetData& AD : Assets)
+			{
+				if (AD.AssetClassPath == UStaticMesh::StaticClass()->GetClassPathName()) { Key += AD.GetObjectPathString() + TEXT(";"); }
+			}
+			if (!Key.IsEmpty()) { return Key; }
+			TArray<FString> Folders;
+			CB->Get().GetSelectedFolders(Folders);
+			for (const FString& F : Folders) { Key += TEXT("F:") + F + TEXT(";"); }
+			return Key;
+		}
+
+		UStaticMesh* MeshFromBrowserSelection()
+		{
+			TArray<FString> Folders;
+			TArray<UStaticMesh*> Meshes;
+			SCFLODChain::GetContentBrowserSelection(Folders, Meshes);
+			if (Meshes.Num() > 0) { return Meshes[0]; }
+			for (const FString& F : Folders)
+			{
+				TArray<UStaticMesh*> InFolder;
+				SCFLODChain::GetMeshesInFolder(F, InFolder);
+				InFolder.Sort([](const UStaticMesh& A, const UStaticMesh& B) { return A.GetName() < B.GetName(); });
+				if (InFolder.Num() > 0) { return InFolder[0]; }
+			}
+			return nullptr;
+		}
+	}
+
+	bool PollSelectedMesh(FString& InOutLevelKey, FString& InOutBrowserKey, UStaticMesh*& OutMesh)
+	{
+		OutMesh = nullptr;
+		UStaticMesh* LevelMesh = GetLevelSelectedMesh();
+		const FString LevelKey = LevelMesh ? LevelMesh->GetPathName() : FString();
+		const FString BrowserKey = BrowserSelectionKey();
+
+		bool bLevelChanged = false, bBrowserChanged = false;
+		if (LevelKey != InOutLevelKey) { InOutLevelKey = LevelKey; bLevelChanged = true; }
+		if (BrowserKey != InOutBrowserKey) { InOutBrowserKey = BrowserKey; bBrowserChanged = true; }
+
+		if (bLevelChanged && LevelMesh) { OutMesh = LevelMesh; return true; }
+		if (bBrowserChanged && !BrowserKey.IsEmpty())
+		{
+			OutMesh = MeshFromBrowserSelection();
+			return OutMesh != nullptr;
+		}
+		return false;
+	}
+
+	UStaticMesh* ResolveSelectedMesh()
+	{
+		if (UStaticMesh* M = GetLevelSelectedMesh()) { return M; }
+		return MeshFromBrowserSelection();
 	}
 
 	FSCFResult GenerateAuto(UStaticMesh* Mesh, const USCFToolSettings& S)
@@ -464,37 +624,34 @@ namespace SCFEditorUtils
 			return R;
 		}
 
-		const SCF::FParams P = S.MakeParams();
 		SCF::FPlaneSet Set;
-		SCF::Analyze(Pos, Idx, P, Set);
-		UE_LOG(LogSCF, Log, TEXT("[%s] %d verts, %d tris -> %d plane(s) after filters"),
-			*Mesh->GetName(), Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
+		SCF::Analyze(Pos, Idx, MakeAnalysisParams(S), Set);
+		TArray<FSCFPlaneJob> Jobs;
+		PlanJobs(Set, S, Jobs);
+		UE_LOG(LogSCF, Log, TEXT("[%s] %d verts, %d tris -> %d plane(s) found, %d to build (zones: %d)"),
+			*Mesh->GetName(), Pos.Num(), Idx.Num() / 3, Set.Clusters.Num(), Jobs.Num(), S.Zones.Num());
 
-		TArray<int32> Ids;
-		for (int32 ci = 0; ci < Set.Clusters.Num(); ++ci)
+		if (Jobs.Num() == 0)
 		{
-			if (S.bSkipDownFacingPlanes && Set.Clusters[ci].Normal.Z < -0.7) { continue; }
-			Ids.Add(ci);
-		}
-		if (Ids.Num() == 0)
-		{
-			R.Message = FString::Printf(TEXT("No boxes: %d verts, %d tris, %d plane(s). Lower 'Min Plane Area' / 'Min Box Size' or raise the tolerances."),
+			R.Message = FString::Printf(TEXT("No boxes: %d verts, %d tris, %d plane(s) found. Lower 'Min Plane Area' / 'Detail Size' or raise the tolerances."),
 				Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
 			return R;
 		}
 
+		TArray<int32> Ids;
+		for (const FSCFPlaneJob& J : Jobs) { Ids.Add(J.Cluster); }
 		TArray<int32> Rejected;
 		FindLODDisagreements(Mesh, ResolveLOD(Mesh, S.SourceLOD), Set, Ids, S, Rejected);
 		if (Rejected.Num() > 0)
 		{
-			Ids.RemoveAll([&Rejected](int32 Id) { return Rejected.Contains(Id); });
-			if (Ids.Num() == 0)
+			Jobs.RemoveAll([&Rejected](const FSCFPlaneJob& J) { return Rejected.Contains(J.Cluster); });
+			if (Jobs.Num() == 0)
 			{
 				R.Message = FString::Printf(TEXT("All %d plane(s) were rejected: not present in every LOD. Raise 'LOD Match Tolerance' or lower 'LOD Min Coverage'."), Rejected.Num());
 				return R;
 			}
 		}
-		R = AddBoxesFromPlanes(Mesh, Set, Ids, P, S, TEXT("SCF_Auto"), true);
+		R = AddBoxesFromJobs(Mesh, Set, Jobs, S, TEXT("SCF_Auto"), true);
 		if (Rejected.Num() > 0)
 		{
 			R.Message += FString::Printf(TEXT(" %d plane(s) skipped (not in all LODs)."), Rejected.Num());
@@ -664,3 +821,1495 @@ namespace SCFEditorUtils
 }
 
 #undef LOCTEXT_NAMESPACE
+
+// todo : mid 
+
+// #include "SCFEditorUtils.h"
+//
+// #include "SCFSettings.h"
+// #include "SCFMarkerActor.h"
+// #include "SCFLODChain.h"
+// #include "Core/SCFCore.h"
+//
+// #include "AssetRegistry/AssetData.h"
+// #include "Components/StaticMeshComponent.h"
+// #include "ContentBrowserModule.h"
+// #include "IContentBrowserSingleton.h"
+// #include "Editor.h"
+// #include "Engine/Selection.h"
+// #include "Engine/StaticMesh.h"
+// #include "EngineUtils.h"
+// #include "Framework/Notifications/NotificationManager.h"
+// #include "MeshDescription.h"
+// #include "PhysicsEngine/BodySetup.h"
+// #include "ScopedTransaction.h"
+// #include "StaticMeshAttributes.h"
+// #include "StaticMeshResources.h"
+// #include "UObject/UObjectIterator.h"
+// #include "Widgets/Notifications/SNotificationList.h"
+//
+// DEFINE_LOG_CATEGORY_STATIC(LogSCF, Log, All);
+//
+// #define LOCTEXT_NAMESPACE "SimpleCollisionForge"
+//
+// namespace
+// {
+// 	const TCHAR* GGeneratedPrefix = TEXT("SCF_");
+//
+// 	// Remembered so the marker buttons keep working while the markers (not the mesh) are selected.
+// 	TWeakObjectPtr<UStaticMeshComponent> GLastTargetComp;
+//
+// 	// Requested < 0 means "Auto": use the mesh's own "LOD For Collision" (Static Mesh editor > LOD Settings).
+// 	int32 ResolveLOD(UStaticMesh* Mesh, int32 Requested)
+// 	{
+// 		const int32 NumLODs = FMath::Max(1, Mesh->GetNumLODs());
+// 		const int32 L = (Requested < 0) ? Mesh->LODForCollision : Requested;
+// 		return FMath::Clamp(L, 0, NumLODs - 1);
+// 	}
+//
+// 	// LODs that were generated by the editor (reduction settings) have no source mesh description;
+// 	// their triangles only exist in the built render data.
+// 	bool ExtractFromRenderData(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		const FStaticMeshRenderData* RD = Mesh->GetRenderData();
+// 		if (!RD || !RD->LODResources.IsValidIndex(LOD))
+// 		{
+// 			OutError = FString::Printf(TEXT("'%s' LOD %d has no built render data."), *Mesh->GetName(), LOD);
+// 			return false;
+// 		}
+// 		const FStaticMeshLODResources& Res = RD->LODResources[LOD];
+// 		const uint32 NumVerts = Res.VertexBuffers.PositionVertexBuffer.GetNumVertices();
+// 		const int32 NumIndices = Res.IndexBuffer.GetNumIndices();
+// 		if (NumVerts == 0 || NumIndices < 3)
+// 		{
+// 			OutError = FString::Printf(TEXT("'%s' LOD %d: render data has no CPU-accessible triangles."), *Mesh->GetName(), LOD);
+// 			return false;
+// 		}
+// 		OutPos.Reserve((int32)NumVerts);
+// 		for (uint32 V = 0; V < NumVerts; ++V)
+// 		{
+// 			OutPos.Add(FVector(Res.VertexBuffers.PositionVertexBuffer.VertexPosition(V)));
+// 		}
+// 		for (int32 I = 0; I + 2 < NumIndices; I += 3)
+// 		{
+// 			// same winding fix as below: UE front faces are clockwise
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 0));
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 2));
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 1));
+// 		}
+// 		return true;
+// 	}
+//
+// 	bool ExtractMesh(UStaticMesh* Mesh, int32 RequestedLOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		if (!Mesh)
+// 		{
+// 			OutError = TEXT("No target static mesh.");
+// 			return false;
+// 		}
+// 		const int32 LOD = ResolveLOD(Mesh, RequestedLOD);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] analysing LOD %d (requested %d, LOD For Collision = %d, %d LOD(s))"),
+// 			*Mesh->GetName(), LOD, RequestedLOD, Mesh->LODForCollision, Mesh->GetNumLODs());
+//
+// 		const FMeshDescription* MD = Mesh->IsSourceModelValid(LOD) ? Mesh->GetMeshDescription(LOD) : nullptr;
+// 		if (!MD)
+// 		{
+// 			UE_LOG(LogSCF, Log, TEXT("[%s] LOD %d has no source mesh description, reading built render data instead."), *Mesh->GetName(), LOD);
+// 			return ExtractFromRenderData(Mesh, LOD, OutPos, OutIdx, OutError);
+// 		}
+//
+// 		FStaticMeshConstAttributes Attr(*MD);
+// 		auto VertexPositions = Attr.GetVertexPositions();
+//
+// 		TMap<FVertexID, int32> Remap;
+// 		for (const FVertexID V : MD->Vertices().GetElementIDs())
+// 		{
+// 			Remap.Add(V, OutPos.Num());
+// 			OutPos.Add(FVector(VertexPositions[V]));
+// 		}
+// 		for (const FTriangleID T : MD->Triangles().GetElementIDs())
+// 		{
+// 			const auto TV = MD->GetTriangleVertices(T);
+// 			// UE front faces are clockwise; the core expects counter-clockwise = outward normal, so swap 1 and 2.
+// 			OutIdx.Add(Remap[TV[0]]);
+// 			OutIdx.Add(Remap[TV[2]]);
+// 			OutIdx.Add(Remap[TV[1]]);
+// 		}
+// 		return OutIdx.Num() >= 3;
+// 	}
+//
+// 	UBodySetup* GetOrCreateBodySetup(UStaticMesh* Mesh)
+// 	{
+// 		UBodySetup* BS = Mesh->GetBodySetup();
+// 		if (!BS)
+// 		{
+// 			Mesh->CreateBodySetup();
+// 			BS = Mesh->GetBodySetup();
+// 		}
+// 		return BS;
+// 	}
+//
+// 	void FinalizeCollision(UStaticMesh* Mesh, UBodySetup* BS, bool bSimpleAsComplex)
+// 	{
+// 		if (bSimpleAsComplex)
+// 		{
+// 			BS->CollisionTraceFlag = CTF_UseSimpleAsComplex;
+// 		}
+// 		BS->InvalidatePhysicsData();
+// 		BS->CreatePhysicsMeshes();
+// 		Mesh->MarkPackageDirty();
+//
+// 		for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
+// 		{
+// 			if (It->GetStaticMesh() == Mesh)
+// 			{
+// 				It->RecreatePhysicsState();
+// 			}
+// 		}
+// 		if (GEditor)
+// 		{
+// 			GEditor->RedrawAllViewports();
+// 		}
+// 	}
+//
+// 	int32 RemoveGeneratedInternal(UBodySetup* BS)
+// 	{
+// 		int32 N = BS->AggGeom.BoxElems.RemoveAll([](const FKBoxElem& E)
+// 		{
+// 			return E.GetName().ToString().StartsWith(GGeneratedPrefix);
+// 		});
+// 		N += BS->AggGeom.ConvexElems.RemoveAll([](const FKConvexElem& E)
+// 		{
+// 			return E.GetName().ToString().StartsWith(GGeneratedPrefix);
+// 		});
+// 		return N;
+// 	}
+//
+// 	int32 AddBoxes(UStaticMesh* Mesh, const TArray<SCF::FBoxResult>& Boxes, const TCHAR* NameTag, const USCFToolSettings& S, bool bAllowClean,
+// 		const TArray<SCF::FConvexPrism>* Prisms = nullptr)
+// 	{
+// 		UBodySetup* BS = GetOrCreateBodySetup(Mesh);
+// 		if (!BS)
+// 		{
+// 			return 0;
+// 		}
+//
+// 		const FScopedTransaction Tx(LOCTEXT("AddBoxesTx", "Simple Collision Forge"));
+// 		Mesh->Modify();
+// 		BS->Modify();
+//
+// 		if (bAllowClean)
+// 		{
+// 			switch (S.CleanMode)
+// 			{
+// 			case ESCFCleanMode::ReplaceGenerated: RemoveGeneratedInternal(BS); break;
+// 			case ESCFCleanMode::ClearAllSimple:   BS->RemoveSimpleCollision(); break;
+// 			default: break;
+// 			}
+// 		}
+//
+// 		int32 Counter = 0;
+// 		for (const FKBoxElem& E : BS->AggGeom.BoxElems)
+// 		{
+// 			if (E.GetName().ToString().StartsWith(NameTag)) { ++Counter; }
+// 		}
+//
+// 		int32 Added = 0;
+// 		for (const SCF::FBoxResult& B : Boxes)
+// 		{
+// 			FKBoxElem E;
+// 			E.X = static_cast<float>(B.HalfExtents.X * 2.0);
+// 			E.Y = static_cast<float>(B.HalfExtents.Y * 2.0);
+// 			E.Z = static_cast<float>(B.HalfExtents.Z * 2.0);
+// 			const FMatrix Basis(B.AxisX, B.AxisY, B.AxisZ, FVector::ZeroVector);
+// 			E.SetTransform(FTransform(FQuat(Basis), B.Center));
+// 			E.SetName(FName(*FString::Printf(TEXT("%s_%d"), NameTag, Counter++)));
+// 			BS->AggGeom.BoxElems.Add(E);
+// 			++Added;
+// 		}
+//
+// 		if (Prisms)
+// 		{
+// 			int32 ConvexCounter = 0;
+// 			for (const FKConvexElem& E : BS->AggGeom.ConvexElems)
+// 			{
+// 				if (E.GetName().ToString().StartsWith(NameTag)) { ++ConvexCounter; }
+// 			}
+// 			for (const SCF::FConvexPrism& Pr : *Prisms)
+// 			{
+// 				if (Pr.Verts.Num() < 4) { continue; }
+// 				FKConvexElem E;
+// 				E.VertexData = Pr.Verts;
+// 				E.UpdateElemBox();
+// 				E.SetName(FName(*FString::Printf(TEXT("%s_Convex_%d"), NameTag, ConvexCounter++)));
+// 				BS->AggGeom.ConvexElems.Add(E);
+// 				++Added;
+// 			}
+// 		}
+//
+// 		FinalizeCollision(Mesh, BS, S.bUseSimpleAsComplex);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] added %d shape(s); BodySetup now has %d box elem(s), TraceFlag=%d"),
+// 			*Mesh->GetName(), Added, BS->AggGeom.BoxElems.Num(), (int32)BS->CollisionTraceFlag);
+// 		for (const FKBoxElem& E : BS->AggGeom.BoxElems)
+// 		{
+// 			UE_LOG(LogSCF, Log, TEXT("   %s center=%s size=(%.1f %.1f %.1f)"), *E.GetName().ToString(), *E.Center.ToString(), E.X, E.Y, E.Z);
+// 		}
+// 		return Added;
+// 	}
+//
+// 	// ---- marker helpers ----
+// 	struct FMarkerContext
+// 	{
+// 		UStaticMeshComponent* Comp = nullptr;
+// 		UStaticMesh* Mesh = nullptr;
+// 		TArray<ASCFMarkerActor*> Markers;
+// 	};
+//
+// 	bool ResolveContext(USCFToolSettings& S, FMarkerContext& Ctx, FString& OutError)
+// 	{
+// 		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+// 		if (Sel)
+// 		{
+// 			for (FSelectionIterator It(*Sel); It; ++It)
+// 			{
+// 				AActor* A = Cast<AActor>(*It);
+// 				if (!A) { continue; }
+// 				if (ASCFMarkerActor* M = Cast<ASCFMarkerActor>(A))
+// 				{
+// 					Ctx.Markers.Add(M);
+// 				}
+// 				else if (!Ctx.Comp)
+// 				{
+// 					TArray<UStaticMeshComponent*> Comps;
+// 					A->GetComponents(Comps);
+// 					for (UStaticMeshComponent* C : Comps)
+// 					{
+// 						if (C && C->GetStaticMesh()) { Ctx.Comp = C; break; }
+// 					}
+// 				}
+// 			}
+// 		}
+// 		if (Ctx.Comp)
+// 		{
+// 			GLastTargetComp = Ctx.Comp;
+// 		}
+// 		else if (GLastTargetComp.IsValid())
+// 		{
+// 			Ctx.Comp = GLastTargetComp.Get();
+// 		}
+// 		if (!Ctx.Comp || !Ctx.Comp->GetStaticMesh())
+// 		{
+// 			OutError = TEXT("Select the Static Mesh actor in the level first (then the markers).");
+// 			return false;
+// 		}
+// 		Ctx.Mesh = Ctx.Comp->GetStaticMesh();
+// 		S.TargetMesh = Ctx.Mesh;
+//
+// 		if (Ctx.Markers.Num() == 0)
+// 		{
+// 			UWorld* World = GEditor->GetEditorWorldContext().World();
+// 			for (TActorIterator<ASCFMarkerActor> It(World); It; ++It)
+// 			{
+// 				Ctx.Markers.Add(*It);
+// 			}
+// 		}
+// 		return true;
+// 	}
+//
+// 	void ConsumeMarkers(const FMarkerContext& Ctx)
+// 	{
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			if (M && M->GetWorld())
+// 			{
+// 				M->GetWorld()->EditorDestroyActor(M, true);
+// 			}
+// 		}
+// 	}
+// }
+//
+// namespace SCFEditorUtils
+// {
+// 	void Toast(const FString& Text, bool bSuccess)
+// 	{
+// 		UE_LOG(LogSCF, Log, TEXT("%s"), *Text);
+// 		FNotificationInfo Info(FText::FromString(Text));
+// 		Info.ExpireDuration = 4.0f;
+// 		Info.bFireAndForget = true;
+// 		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+// 		if (Item.IsValid())
+// 		{
+// 			Item->SetCompletionState(bSuccess ? SNotificationItem::CS_Success : SNotificationItem::CS_Fail);
+// 		}
+// 	}
+//
+// 	bool ExtractMeshForTool(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		return ExtractMesh(Mesh, LOD, OutPos, OutIdx, OutError);
+// 	}
+//
+// 	int32 ResolveSourceLOD(UStaticMesh* Mesh, int32 RequestedLOD)
+// 	{
+// 		return Mesh ? ResolveLOD(Mesh, RequestedLOD) : 0;
+// 	}
+//
+// 	void FindLODDisagreements(UStaticMesh* Mesh, int32 PrimaryLOD, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+// 		const USCFToolSettings& S, TArray<int32>& OutRejected)
+// 	{
+// 		OutRejected.Reset();
+// 		if (!Mesh || S.SourceLOD >= 0) { return; }
+// 		const int32 NumLODs = Mesh->GetNumLODs();
+// 		if (NumLODs < 2) { return; }
+//
+// 		TMap<int32, double> MinCoverage;
+// 		for (const int32 Id : ClusterIds) { MinCoverage.Add(Id, 1.0); }
+//
+// 		for (int32 L = 0; L < NumLODs; ++L)
+// 		{
+// 			if (L == PrimaryLOD) { continue; }
+// 			TArray<FVector> P;
+// 			TArray<int32> I;
+// 			FString Err;
+// 			if (!ExtractMesh(Mesh, L, P, I, Err))
+// 			{
+// 				UE_LOG(LogSCF, Warning, TEXT("[%s] LOD %d skipped in the LOD comparison: %s"), *Mesh->GetName(), L, *Err);
+// 				continue;
+// 			}
+// 			for (const int32 Id : ClusterIds)
+// 			{
+// 				const double Cov = SCF::PlaneCoverage(Set, Id, P, I, S.LODMatchTolerance, S.AngleTolerance);
+// 				double& Min = MinCoverage.FindChecked(Id);
+// 				Min = FMath::Min(Min, Cov);
+// 				if (Cov < S.LODMinCoverage)
+// 				{
+// 					const SCF::FCluster& C = Set.Clusters[Id];
+// 					UE_LOG(LogSCF, Log, TEXT("[%s] plane %d (area %.0f cm2, normal %s) is only %.0f%% present in LOD %d"),
+// 						*Mesh->GetName(), Id, C.Area, *FVector(C.Normal).ToCompactString(), Cov * 100.0, L);
+// 				}
+// 			}
+// 		}
+// 		for (const int32 Id : ClusterIds)
+// 		{
+// 			if (MinCoverage.FindChecked(Id) < S.LODMinCoverage) { OutRejected.Add(Id); }
+// 		}
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] LOD comparison vs LOD %d: %d of %d plane(s) not confirmed by all LODs (min coverage %.0f%%, tolerance %.1f cm)"),
+// 			*Mesh->GetName(), PrimaryLOD, OutRejected.Num(), ClusterIds.Num(), S.LODMinCoverage * 100.0, S.LODMatchTolerance);
+// 	}
+//
+// 	UStaticMeshComponent* GetSelectedMeshComponent()
+// 	{
+// 		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+// 		if (!Sel) { return nullptr; }
+// 		for (FSelectionIterator It(*Sel); It; ++It)
+// 		{
+// 			AActor* A = Cast<AActor>(*It);
+// 			if (!A || Cast<ASCFMarkerActor>(A)) { continue; }
+// 			TArray<UStaticMeshComponent*> Comps;
+// 			A->GetComponents(Comps);
+// 			for (UStaticMeshComponent* C : Comps)
+// 			{
+// 				if (C && C->GetStaticMesh())
+// 				{
+// 					GLastTargetComp = C;
+// 					return C;
+// 				}
+// 			}
+// 		}
+// 		return nullptr;
+// 	}
+//
+// 	FSCFResult AddBoxFromLocalPoints(UStaticMesh* Mesh, const TArray<FVector>& LocalPoints, const USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+// 		if (LocalPoints.Num() < 3) { R.Message = TEXT("Need at least 3 points."); return R; }
+//
+// 		SCF::FPlaneRect Rect;
+// 		if (!SCF::FitRectToPoints(LocalPoints, Rect))
+// 		{
+// 			R.Message = TEXT("Points are collinear - cannot define a plane.");
+// 			return R;
+// 		}
+// 		// Face away from the mesh bounds centre so 'Behind' means 'towards the inside'.
+// 		const FVector Pivot = Mesh->GetBounds().Origin;
+// 		if (FVector::DotProduct(Rect.Normal, Rect.Center - Pivot) < 0.0)
+// 		{
+// 			SCF::FlipRect(Rect);
+// 		}
+//
+// 		TArray<SCF::FBoxResult> Boxes;
+// 		Boxes.Add(SCF::RectToBox(Rect, S.Thickness, S.GetThicknessMode(S.MarkerThicknessMode)));
+// 		R.Planes = 1;
+// 		R.Boxes = AddBoxes(Mesh, Boxes, TEXT("SCF_Marker"), S, false);
+// 		R.bOk = R.Boxes > 0;
+// 		R.Message = FString::Printf(TEXT("%s: 1 box from %d point(s)."), *Mesh->GetName(), LocalPoints.Num());
+// 		return R;
+// 	}
+//
+// 	FSCFResult AddBoxesFromJobs(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<FSCFPlaneJob>& Jobs,
+// 		const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+// 	{
+// 		FSCFResult R;
+// 		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+//
+// 		const SCF::EThicknessMode Mode = S.GetThicknessMode(S.ThicknessMode);
+// 		const int32 Cap = S.GetMaxTotalShapes();
+// 		TArray<SCF::FBoxResult> Boxes;
+// 		TArray<SCF::FConvexPrism> Prisms;
+// 		bool bCapped = false;
+// 		for (const FSCFPlaneJob& J : Jobs)
+// 		{
+// 			TArray<SCF::FPlaneRect> Rects;
+// 			TArray<SCF::FPlanePoly> Polys;
+// 			SCF::BuildShapes(Set, J.Cluster, J.Params, Rects, Polys);
+// 			++R.Planes;
+// 			for (const SCF::FPlanePoly& Poly : Polys)
+// 			{
+// 				if (Boxes.Num() + Prisms.Num() >= Cap) { bCapped = true; break; }
+// 				Prisms.Add(SCF::PolyToPrism(Poly, S.Thickness, Mode));
+// 			}
+// 			for (const SCF::FPlaneRect& Rect : Rects)
+// 			{
+// 				if (Boxes.Num() + Prisms.Num() >= Cap) { bCapped = true; break; }
+// 				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, Mode));
+// 			}
+// 		}
+// 		if (Boxes.Num() == 0 && Prisms.Num() == 0)
+// 		{
+// 			R.Message = FString::Printf(TEXT("No shapes from %d plane(s) (filters too strict?)."), Jobs.Num());
+// 			return R;
+// 		}
+// 		R.Boxes = AddBoxes(Mesh, Boxes, NameTag, S, bAllowClean, &Prisms);
+// 		R.Convex = Prisms.Num();
+// 		R.bOk = R.Boxes > 0;
+// 		R.Message = FString::Printf(TEXT("%s: %d plane(s) -> %d box(es) + %d triangle/convex slab(s)."), *Mesh->GetName(), R.Planes, R.Boxes - R.Convex, R.Convex);
+// 		if (bCapped) { R.Message += FString::Printf(TEXT(" Shape cap (%d) reached - the rest was dropped."), Cap); }
+// 		return R;
+// 	}
+//
+// 	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+// 		const SCF::FParams& P, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+// 	{
+// 		TArray<FSCFPlaneJob> Jobs;
+// 		for (const int32 ci : ClusterIds)
+// 		{
+// 			FSCFPlaneJob J;
+// 			J.Cluster = ci;
+// 			J.Params = P;
+// 			Jobs.Add(J);
+// 		}
+// 		return AddBoxesFromJobs(Mesh, Set, Jobs, S, NameTag, bAllowClean);
+// 	}
+//
+// 	SCF::FParams MakeAnalysisParams(const USCFToolSettings& S)
+// 	{
+// 		SCF::FParams P = S.MakeParams();
+// 		for (const FSCFZone& Z : S.Zones)
+// 		{
+// 			if (Z.bEnabled) { P.MinPlaneArea = FMath::Min(P.MinPlaneArea, S.MakeZoneParams(Z).MinPlaneArea); }
+// 		}
+// 		P.MaxPlanes = 1000000; // the plane limit is applied in PlanJobs
+// 		return P;
+// 	}
+//
+// 	int32 FindZoneForCluster(const SCF::FPlaneSet& Set, int32 ClusterIndex, const USCFToolSettings& S)
+// 	{
+// 		if (S.Zones.Num() == 0 || !Set.Clusters.IsValidIndex(ClusterIndex)) { return -1; }
+// 		const SCF::FCluster& C = Set.Clusters[ClusterIndex];
+// 		for (int32 zi = 0; zi < S.Zones.Num(); ++zi)
+// 		{
+// 			const FSCFZone& Z = S.Zones[zi];
+// 			if (!Z.bEnabled) { continue; }
+// 			const FBox ZoneBox(Z.Center - Z.Extent, Z.Center + Z.Extent);
+// 			for (const int32 T : C.Triangles)
+// 			{
+// 				const FVector& A = Set.Positions[Set.Indices[T * 3]];
+// 				const FVector& B = Set.Positions[Set.Indices[T * 3 + 1]];
+// 				const FVector& D = Set.Positions[Set.Indices[T * 3 + 2]];
+// 				FBox TriBox(A, A);
+// 				TriBox += B;
+// 				TriBox += D;
+// 				if (ZoneBox.Intersect(TriBox)) { return zi; }
+// 			}
+// 		}
+// 		return -1;
+// 	}
+//
+// 	void PlanJobs(const SCF::FPlaneSet& Set, const USCFToolSettings& S, TArray<FSCFPlaneJob>& OutJobs)
+// 	{
+// 		OutJobs.Reset();
+// 		const SCF::FParams Global = S.MakeParams();
+// 		TArray<FSCFPlaneJob> ZoneJobs, GlobalJobs;
+// 		for (int32 ci = 0; ci < Set.Clusters.Num(); ++ci)
+// 		{
+// 			const SCF::FCluster& C = Set.Clusters[ci];
+// 			if (S.bSkipDownFacingPlanes && C.Normal.Z < -0.7) { continue; }
+// 			FSCFPlaneJob J;
+// 			J.Cluster = ci;
+// 			J.ZoneIndex = FindZoneForCluster(Set, ci, S);
+// 			J.Params = J.ZoneIndex >= 0 ? S.MakeZoneParams(S.Zones[J.ZoneIndex]) : Global;
+// 			if (C.Area < J.Params.MinPlaneArea) { continue; }
+// 			(J.ZoneIndex >= 0 ? ZoneJobs : GlobalJobs).Add(J);
+// 		}
+// 		OutJobs = ZoneJobs;      // zone planes first so that a shape cap never removes the detail the user asked for
+// 		OutJobs.Append(GlobalJobs);
+// 		if (OutJobs.Num() > Global.MaxPlanes) { OutJobs.SetNum(Global.MaxPlanes); }
+// 	}
+//
+// 	UStaticMesh* GetLevelSelectedMesh()
+// 	{
+// 		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+// 		if (!Sel) { return nullptr; }
+// 		for (FSelectionIterator It(*Sel); It; ++It)
+// 		{
+// 			AActor* A = Cast<AActor>(*It);
+// 			if (!A || Cast<ASCFMarkerActor>(A)) { continue; }
+// 			TArray<UStaticMeshComponent*> Comps;
+// 			A->GetComponents(Comps);
+// 			for (UStaticMeshComponent* C : Comps)
+// 			{
+// 				if (C && C->GetStaticMesh()) { return C->GetStaticMesh(); }
+// 			}
+// 		}
+// 		return nullptr;
+// 	}
+//
+// 	namespace
+// 	{
+// 		FString BrowserSelectionKey()
+// 		{
+// 			FContentBrowserModule* CB = FModuleManager::GetModulePtr<FContentBrowserModule>("ContentBrowser");
+// 			if (!CB) { return FString(); }
+// 			TArray<FAssetData> Assets;
+// 			CB->Get().GetSelectedAssets(Assets);
+// 			FString Key;
+// 			for (const FAssetData& AD : Assets)
+// 			{
+// 				if (AD.AssetClassPath == UStaticMesh::StaticClass()->GetClassPathName()) { Key += AD.GetObjectPathString() + TEXT(";"); }
+// 			}
+// 			if (!Key.IsEmpty()) { return Key; }
+// 			TArray<FString> Folders;
+// 			CB->Get().GetSelectedFolders(Folders);
+// 			for (const FString& F : Folders) { Key += TEXT("F:") + F + TEXT(";"); }
+// 			return Key;
+// 		}
+//
+// 		UStaticMesh* MeshFromBrowserSelection()
+// 		{
+// 			TArray<FString> Folders;
+// 			TArray<UStaticMesh*> Meshes;
+// 			SCFLODChain::GetContentBrowserSelection(Folders, Meshes);
+// 			if (Meshes.Num() > 0) { return Meshes[0]; }
+// 			for (const FString& F : Folders)
+// 			{
+// 				TArray<UStaticMesh*> InFolder;
+// 				SCFLODChain::GetMeshesInFolder(F, InFolder);
+// 				InFolder.Sort([](const UStaticMesh& A, const UStaticMesh& B) { return A.GetName() < B.GetName(); });
+// 				if (InFolder.Num() > 0) { return InFolder[0]; }
+// 			}
+// 			return nullptr;
+// 		}
+// 	}
+//
+// 	bool PollSelectedMesh(FString& InOutLevelKey, FString& InOutBrowserKey, UStaticMesh*& OutMesh)
+// 	{
+// 		OutMesh = nullptr;
+// 		UStaticMesh* LevelMesh = GetLevelSelectedMesh();
+// 		const FString LevelKey = LevelMesh ? LevelMesh->GetPathName() : FString();
+// 		const FString BrowserKey = BrowserSelectionKey();
+//
+// 		bool bLevelChanged = false, bBrowserChanged = false;
+// 		if (LevelKey != InOutLevelKey) { InOutLevelKey = LevelKey; bLevelChanged = true; }
+// 		if (BrowserKey != InOutBrowserKey) { InOutBrowserKey = BrowserKey; bBrowserChanged = true; }
+//
+// 		if (bLevelChanged && LevelMesh) { OutMesh = LevelMesh; return true; }
+// 		if (bBrowserChanged && !BrowserKey.IsEmpty())
+// 		{
+// 			OutMesh = MeshFromBrowserSelection();
+// 			return OutMesh != nullptr;
+// 		}
+// 		return false;
+// 	}
+//
+// 	UStaticMesh* ResolveSelectedMesh()
+// 	{
+// 		if (UStaticMesh* M = GetLevelSelectedMesh()) { return M; }
+// 		return MeshFromBrowserSelection();
+// 	}
+//
+// 	FSCFResult GenerateAuto(UStaticMesh* Mesh, const USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Mesh, S.SourceLOD, Pos, Idx, R.Message))
+// 		{
+// 			return R;
+// 		}
+//
+// 		SCF::FPlaneSet Set;
+// 		SCF::Analyze(Pos, Idx, MakeAnalysisParams(S), Set);
+// 		TArray<FSCFPlaneJob> Jobs;
+// 		PlanJobs(Set, S, Jobs);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] %d verts, %d tris -> %d plane(s) found, %d to build (zones: %d)"),
+// 			*Mesh->GetName(), Pos.Num(), Idx.Num() / 3, Set.Clusters.Num(), Jobs.Num(), S.Zones.Num());
+//
+// 		if (Jobs.Num() == 0)
+// 		{
+// 			R.Message = FString::Printf(TEXT("No boxes: %d verts, %d tris, %d plane(s) found. Lower 'Min Plane Area' / 'Detail Size' or raise the tolerances."),
+// 				Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
+// 			return R;
+// 		}
+//
+// 		TArray<int32> Ids;
+// 		for (const FSCFPlaneJob& J : Jobs) { Ids.Add(J.Cluster); }
+// 		TArray<int32> Rejected;
+// 		FindLODDisagreements(Mesh, ResolveLOD(Mesh, S.SourceLOD), Set, Ids, S, Rejected);
+// 		if (Rejected.Num() > 0)
+// 		{
+// 			Jobs.RemoveAll([&Rejected](const FSCFPlaneJob& J) { return Rejected.Contains(J.Cluster); });
+// 			if (Jobs.Num() == 0)
+// 			{
+// 				R.Message = FString::Printf(TEXT("All %d plane(s) were rejected: not present in every LOD. Raise 'LOD Match Tolerance' or lower 'LOD Min Coverage'."), Rejected.Num());
+// 				return R;
+// 			}
+// 		}
+// 		R = AddBoxesFromJobs(Mesh, Set, Jobs, S, TEXT("SCF_Auto"), true);
+// 		if (Rejected.Num() > 0)
+// 		{
+// 			R.Message += FString::Printf(TEXT(" %d plane(s) skipped (not in all LODs)."), Rejected.Num());
+// 		}
+// 		return R;
+// 	}
+//
+// 	int32 RemoveGenerated(UStaticMesh* Mesh)
+// 	{
+// 		if (!Mesh) { return 0; }
+// 		UBodySetup* BS = Mesh->GetBodySetup();
+// 		if (!BS) { return 0; }
+// 		const FScopedTransaction Tx(LOCTEXT("RemoveTx", "Remove generated collision"));
+// 		Mesh->Modify();
+// 		BS->Modify();
+// 		const int32 N = RemoveGeneratedInternal(BS);
+// 		if (N > 0)
+// 		{
+// 			FinalizeCollision(Mesh, BS, false);
+// 		}
+// 		return N;
+// 	}
+//
+// 	void SpawnMarker(USCFToolSettings& S)
+// 	{
+// 		if (!GEditor) { return; }
+// 		UWorld* World = GEditor->GetEditorWorldContext().World();
+// 		if (!World) { return; }
+//
+// 		FMarkerContext Ctx;
+// 		FString Err;
+// 		FVector Loc = FVector::ZeroVector;
+// 		if (ResolveContext(S, Ctx, Err))
+// 		{
+// 			// Each new marker goes to the next corner of the mesh bounds (cycling through 8), so it starts near geometry.
+// 			int32 Existing = 0;
+// 			for (TActorIterator<ASCFMarkerActor> It(World); It; ++It) { ++Existing; }
+// 			const FBox Box = Ctx.Comp->Bounds.GetBox();
+// 			const int32 Corner = Existing % 8;
+// 			Loc = FVector((Corner & 1) ? Box.Max.X : Box.Min.X,
+// 				(Corner & 2) ? Box.Max.Y : Box.Min.Y,
+// 				(Corner & 4) ? Box.Max.Z : Box.Min.Z);
+// 		}
+//
+// 		FActorSpawnParameters Params;
+// 		Params.ObjectFlags |= RF_Transient;
+// 		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+// 		ASCFMarkerActor* M = World->SpawnActor<ASCFMarkerActor>(Loc, FRotator::ZeroRotator, Params);
+// 		if (M)
+// 		{
+// 			M->SetActorLabel(TEXT("SCF Marker"));
+// 			M->SetActorScale3D(FVector(S.MarkerScale)); // root = sphere, 1.0 == 100cm diameter
+// 			GEditor->SelectNone(false, true);
+// 			GEditor->SelectActor(M, true, true);
+// 		}
+// 	}
+//
+// 	FSCFResult SnapMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() == 0) { R.Message = TEXT("No markers."); return R; }
+//
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Ctx.Mesh, S.SourceLOD, Pos, Idx, R.Message)) { return R; }
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		int32 Snapped = 0;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			const FVector From = M->GetActorLocation();
+// 			double Best = (S.MarkerSnapRadius <= 0.0f) ? TNumericLimits<double>::Max() : (double)S.MarkerSnapRadius;
+// 			FVector BestWorld = From;
+// 			bool bFound = false;
+// 			for (const FVector& V : Pos)
+// 			{
+// 				const FVector W = XForm.TransformPosition(V);
+// 				const double D = FVector::Dist(W, From);
+// 				if (D <= Best) { Best = D; BestWorld = W; bFound = true; }
+// 			}
+// 			if (bFound)
+// 			{
+// 				M->SetActorLocation(BestWorld);
+// 				++Snapped;
+// 			}
+// 		}
+// 		R.bOk = Snapped > 0;
+// 		R.Boxes = Snapped;
+// 		R.Message = FString::Printf(TEXT("Snapped %d of %d marker(s) to vertices."), Snapped, Ctx.Markers.Num());
+// 		return R;
+// 	}
+//
+// 	FSCFResult BoxFromMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() < 3) { R.Message = TEXT("Need at least 3 markers."); return R; }
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		TArray<FVector> Local;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			Local.Add(XForm.InverseTransformPosition(M->GetActorLocation()));
+// 		}
+//
+// 		R = AddBoxFromLocalPoints(Ctx.Mesh, Local, S);
+// 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
+// 		return R;
+// 	}
+//
+// 	FSCFResult PlanesFromMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() == 0) { R.Message = TEXT("No markers."); return R; }
+//
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Ctx.Mesh, S.SourceLOD, Pos, Idx, R.Message)) { return R; }
+//
+// 		// Marker-picked planes are explicit, so area/size filters are relaxed.
+// 		SCF::FParams P = S.MakeParams();
+// 		P.MinPlaneArea = 0.0;
+// 		P.MinRectSize = 0.5;
+// 		P.MaxPlanes = 1000000;
+// 		SCF::FPlaneSet Set;
+// 		SCF::Analyze(Pos, Idx, P, Set);
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		const double Scale = FMath::Max(Ctx.Comp->GetComponentScale().GetMax(), 1e-3);
+// 		TArray<int32> Picked;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			const FVector L = XForm.InverseTransformPosition(M->GetActorLocation());
+// 			const int32 ci = SCF::FindClusterNearPoint(Set, L, S.MarkerPlaneSearchRadius / Scale);
+// 			if (ci >= 0) { Picked.AddUnique(ci); }
+// 		}
+// 		if (Picked.Num() == 0)
+// 		{
+// 			R.Message = TEXT("No marker is close enough to a face (see 'Marker Plane Search Radius').");
+// 			return R;
+// 		}
+//
+// 		R = AddBoxesFromPlanes(Ctx.Mesh, Set, Picked, P, S, TEXT("SCF_Plane"), false);
+// 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
+// 		return R;
+// 	}
+//
+// 	int32 DeleteAllMarkers()
+// 	{
+// 		if (!GEditor) { return 0; }
+// 		UWorld* World = GEditor->GetEditorWorldContext().World();
+// 		int32 N = 0;
+// 		TArray<ASCFMarkerActor*> All;
+// 		for (TActorIterator<ASCFMarkerActor> It(World); It; ++It) { All.Add(*It); }
+// 		for (ASCFMarkerActor* M : All)
+// 		{
+// 			World->EditorDestroyActor(M, true);
+// 			++N;
+// 		}
+// 		return N;
+// 	}
+// }
+//
+// #undef LOCTEXT_NAMESPACE
+
+// Todo : Old 
+
+// #include "SCFEditorUtils.h"
+//
+// #include "SCFSettings.h"
+// #include "SCFMarkerActor.h"
+// #include "Core/SCFCore.h"
+//
+// #include "Components/StaticMeshComponent.h"
+// #include "Editor.h"
+// #include "Engine/Selection.h"
+// #include "Engine/StaticMesh.h"
+// #include "EngineUtils.h"
+// #include "Framework/Notifications/NotificationManager.h"
+// #include "MeshDescription.h"
+// #include "PhysicsEngine/BodySetup.h"
+// #include "ScopedTransaction.h"
+// #include "StaticMeshAttributes.h"
+// #include "StaticMeshResources.h"
+// #include "UObject/UObjectIterator.h"
+// #include "Widgets/Notifications/SNotificationList.h"
+//
+// DEFINE_LOG_CATEGORY_STATIC(LogSCF, Log, All);
+//
+// #define LOCTEXT_NAMESPACE "SimpleCollisionForge"
+//
+// namespace
+// {
+// 	const TCHAR* GGeneratedPrefix = TEXT("SCF_");
+//
+// 	// Remembered so the marker buttons keep working while the markers (not the mesh) are selected.
+// 	TWeakObjectPtr<UStaticMeshComponent> GLastTargetComp;
+//
+// 	// Requested < 0 means "Auto": use the mesh's own "LOD For Collision" (Static Mesh editor > LOD Settings).
+// 	int32 ResolveLOD(UStaticMesh* Mesh, int32 Requested)
+// 	{
+// 		const int32 NumLODs = FMath::Max(1, Mesh->GetNumLODs());
+// 		const int32 L = (Requested < 0) ? Mesh->LODForCollision : Requested;
+// 		return FMath::Clamp(L, 0, NumLODs - 1);
+// 	}
+//
+// 	// LODs that were generated by the editor (reduction settings) have no source mesh description;
+// 	// their triangles only exist in the built render data.
+// 	bool ExtractFromRenderData(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		const FStaticMeshRenderData* RD = Mesh->GetRenderData();
+// 		if (!RD || !RD->LODResources.IsValidIndex(LOD))
+// 		{
+// 			OutError = FString::Printf(TEXT("'%s' LOD %d has no built render data."), *Mesh->GetName(), LOD);
+// 			return false;
+// 		}
+// 		const FStaticMeshLODResources& Res = RD->LODResources[LOD];
+// 		const uint32 NumVerts = Res.VertexBuffers.PositionVertexBuffer.GetNumVertices();
+// 		const int32 NumIndices = Res.IndexBuffer.GetNumIndices();
+// 		if (NumVerts == 0 || NumIndices < 3)
+// 		{
+// 			OutError = FString::Printf(TEXT("'%s' LOD %d: render data has no CPU-accessible triangles."), *Mesh->GetName(), LOD);
+// 			return false;
+// 		}
+// 		OutPos.Reserve((int32)NumVerts);
+// 		for (uint32 V = 0; V < NumVerts; ++V)
+// 		{
+// 			OutPos.Add(FVector(Res.VertexBuffers.PositionVertexBuffer.VertexPosition(V)));
+// 		}
+// 		for (int32 I = 0; I + 2 < NumIndices; I += 3)
+// 		{
+// 			// same winding fix as below: UE front faces are clockwise
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 0));
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 2));
+// 			OutIdx.Add((int32)Res.IndexBuffer.GetIndex(I + 1));
+// 		}
+// 		return true;
+// 	}
+//
+// 	bool ExtractMesh(UStaticMesh* Mesh, int32 RequestedLOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		if (!Mesh)
+// 		{
+// 			OutError = TEXT("No target static mesh.");
+// 			return false;
+// 		}
+// 		const int32 LOD = ResolveLOD(Mesh, RequestedLOD);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] analysing LOD %d (requested %d, LOD For Collision = %d, %d LOD(s))"),
+// 			*Mesh->GetName(), LOD, RequestedLOD, Mesh->LODForCollision, Mesh->GetNumLODs());
+//
+// 		const FMeshDescription* MD = Mesh->IsSourceModelValid(LOD) ? Mesh->GetMeshDescription(LOD) : nullptr;
+// 		if (!MD)
+// 		{
+// 			UE_LOG(LogSCF, Log, TEXT("[%s] LOD %d has no source mesh description, reading built render data instead."), *Mesh->GetName(), LOD);
+// 			return ExtractFromRenderData(Mesh, LOD, OutPos, OutIdx, OutError);
+// 		}
+//
+// 		FStaticMeshConstAttributes Attr(*MD);
+// 		auto VertexPositions = Attr.GetVertexPositions();
+//
+// 		TMap<FVertexID, int32> Remap;
+// 		for (const FVertexID V : MD->Vertices().GetElementIDs())
+// 		{
+// 			Remap.Add(V, OutPos.Num());
+// 			OutPos.Add(FVector(VertexPositions[V]));
+// 		}
+// 		for (const FTriangleID T : MD->Triangles().GetElementIDs())
+// 		{
+// 			const auto TV = MD->GetTriangleVertices(T);
+// 			// UE front faces are clockwise; the core expects counter-clockwise = outward normal, so swap 1 and 2.
+// 			OutIdx.Add(Remap[TV[0]]);
+// 			OutIdx.Add(Remap[TV[2]]);
+// 			OutIdx.Add(Remap[TV[1]]);
+// 		}
+// 		return OutIdx.Num() >= 3;
+// 	}
+//
+// 	UBodySetup* GetOrCreateBodySetup(UStaticMesh* Mesh)
+// 	{
+// 		UBodySetup* BS = Mesh->GetBodySetup();
+// 		if (!BS)
+// 		{
+// 			Mesh->CreateBodySetup();
+// 			BS = Mesh->GetBodySetup();
+// 		}
+// 		return BS;
+// 	}
+//
+// 	void FinalizeCollision(UStaticMesh* Mesh, UBodySetup* BS, bool bSimpleAsComplex)
+// 	{
+// 		if (bSimpleAsComplex)
+// 		{
+// 			BS->CollisionTraceFlag = CTF_UseSimpleAsComplex;
+// 		}
+// 		BS->InvalidatePhysicsData();
+// 		BS->CreatePhysicsMeshes();
+// 		Mesh->MarkPackageDirty();
+//
+// 		for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
+// 		{
+// 			if (It->GetStaticMesh() == Mesh)
+// 			{
+// 				It->RecreatePhysicsState();
+// 			}
+// 		}
+// 		if (GEditor)
+// 		{
+// 			GEditor->RedrawAllViewports();
+// 		}
+// 	}
+//
+// 	int32 RemoveGeneratedInternal(UBodySetup* BS)
+// 	{
+// 		int32 N = BS->AggGeom.BoxElems.RemoveAll([](const FKBoxElem& E)
+// 		{
+// 			return E.GetName().ToString().StartsWith(GGeneratedPrefix);
+// 		});
+// 		N += BS->AggGeom.ConvexElems.RemoveAll([](const FKConvexElem& E)
+// 		{
+// 			return E.GetName().ToString().StartsWith(GGeneratedPrefix);
+// 		});
+// 		return N;
+// 	}
+//
+// 	int32 AddBoxes(UStaticMesh* Mesh, const TArray<SCF::FBoxResult>& Boxes, const TCHAR* NameTag, const USCFToolSettings& S, bool bAllowClean,
+// 		const TArray<SCF::FConvexPrism>* Prisms = nullptr)
+// 	{
+// 		UBodySetup* BS = GetOrCreateBodySetup(Mesh);
+// 		if (!BS)
+// 		{
+// 			return 0;
+// 		}
+//
+// 		const FScopedTransaction Tx(LOCTEXT("AddBoxesTx", "Simple Collision Forge"));
+// 		Mesh->Modify();
+// 		BS->Modify();
+//
+// 		if (bAllowClean)
+// 		{
+// 			switch (S.CleanMode)
+// 			{
+// 			case ESCFCleanMode::ReplaceGenerated: RemoveGeneratedInternal(BS); break;
+// 			case ESCFCleanMode::ClearAllSimple:   BS->RemoveSimpleCollision(); break;
+// 			default: break;
+// 			}
+// 		}
+//
+// 		int32 Counter = 0;
+// 		for (const FKBoxElem& E : BS->AggGeom.BoxElems)
+// 		{
+// 			if (E.GetName().ToString().StartsWith(NameTag)) { ++Counter; }
+// 		}
+//
+// 		int32 Added = 0;
+// 		for (const SCF::FBoxResult& B : Boxes)
+// 		{
+// 			FKBoxElem E;
+// 			E.X = static_cast<float>(B.HalfExtents.X * 2.0);
+// 			E.Y = static_cast<float>(B.HalfExtents.Y * 2.0);
+// 			E.Z = static_cast<float>(B.HalfExtents.Z * 2.0);
+// 			const FMatrix Basis(B.AxisX, B.AxisY, B.AxisZ, FVector::ZeroVector);
+// 			E.SetTransform(FTransform(FQuat(Basis), B.Center));
+// 			E.SetName(FName(*FString::Printf(TEXT("%s_%d"), NameTag, Counter++)));
+// 			BS->AggGeom.BoxElems.Add(E);
+// 			++Added;
+// 		}
+//
+// 		if (Prisms)
+// 		{
+// 			int32 ConvexCounter = 0;
+// 			for (const FKConvexElem& E : BS->AggGeom.ConvexElems)
+// 			{
+// 				if (E.GetName().ToString().StartsWith(NameTag)) { ++ConvexCounter; }
+// 			}
+// 			for (const SCF::FConvexPrism& Pr : *Prisms)
+// 			{
+// 				if (Pr.Verts.Num() < 4) { continue; }
+// 				FKConvexElem E;
+// 				E.VertexData = Pr.Verts;
+// 				E.UpdateElemBox();
+// 				E.SetName(FName(*FString::Printf(TEXT("%s_Convex_%d"), NameTag, ConvexCounter++)));
+// 				BS->AggGeom.ConvexElems.Add(E);
+// 				++Added;
+// 			}
+// 		}
+//
+// 		FinalizeCollision(Mesh, BS, S.bUseSimpleAsComplex);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] added %d shape(s); BodySetup now has %d box elem(s), TraceFlag=%d"),
+// 			*Mesh->GetName(), Added, BS->AggGeom.BoxElems.Num(), (int32)BS->CollisionTraceFlag);
+// 		for (const FKBoxElem& E : BS->AggGeom.BoxElems)
+// 		{
+// 			UE_LOG(LogSCF, Log, TEXT("   %s center=%s size=(%.1f %.1f %.1f)"), *E.GetName().ToString(), *E.Center.ToString(), E.X, E.Y, E.Z);
+// 		}
+// 		return Added;
+// 	}
+//
+// 	// ---- marker helpers ----
+// 	struct FMarkerContext
+// 	{
+// 		UStaticMeshComponent* Comp = nullptr;
+// 		UStaticMesh* Mesh = nullptr;
+// 		TArray<ASCFMarkerActor*> Markers;
+// 	};
+//
+// 	bool ResolveContext(USCFToolSettings& S, FMarkerContext& Ctx, FString& OutError)
+// 	{
+// 		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+// 		if (Sel)
+// 		{
+// 			for (FSelectionIterator It(*Sel); It; ++It)
+// 			{
+// 				AActor* A = Cast<AActor>(*It);
+// 				if (!A) { continue; }
+// 				if (ASCFMarkerActor* M = Cast<ASCFMarkerActor>(A))
+// 				{
+// 					Ctx.Markers.Add(M);
+// 				}
+// 				else if (!Ctx.Comp)
+// 				{
+// 					TArray<UStaticMeshComponent*> Comps;
+// 					A->GetComponents(Comps);
+// 					for (UStaticMeshComponent* C : Comps)
+// 					{
+// 						if (C && C->GetStaticMesh()) { Ctx.Comp = C; break; }
+// 					}
+// 				}
+// 			}
+// 		}
+// 		if (Ctx.Comp)
+// 		{
+// 			GLastTargetComp = Ctx.Comp;
+// 		}
+// 		else if (GLastTargetComp.IsValid())
+// 		{
+// 			Ctx.Comp = GLastTargetComp.Get();
+// 		}
+// 		if (!Ctx.Comp || !Ctx.Comp->GetStaticMesh())
+// 		{
+// 			OutError = TEXT("Select the Static Mesh actor in the level first (then the markers).");
+// 			return false;
+// 		}
+// 		Ctx.Mesh = Ctx.Comp->GetStaticMesh();
+// 		S.TargetMesh = Ctx.Mesh;
+//
+// 		if (Ctx.Markers.Num() == 0)
+// 		{
+// 			UWorld* World = GEditor->GetEditorWorldContext().World();
+// 			for (TActorIterator<ASCFMarkerActor> It(World); It; ++It)
+// 			{
+// 				Ctx.Markers.Add(*It);
+// 			}
+// 		}
+// 		return true;
+// 	}
+//
+// 	void ConsumeMarkers(const FMarkerContext& Ctx)
+// 	{
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			if (M && M->GetWorld())
+// 			{
+// 				M->GetWorld()->EditorDestroyActor(M, true);
+// 			}
+// 		}
+// 	}
+// }
+//
+// namespace SCFEditorUtils
+// {
+// 	void Toast(const FString& Text, bool bSuccess)
+// 	{
+// 		UE_LOG(LogSCF, Log, TEXT("%s"), *Text);
+// 		FNotificationInfo Info(FText::FromString(Text));
+// 		Info.ExpireDuration = 4.0f;
+// 		Info.bFireAndForget = true;
+// 		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+// 		if (Item.IsValid())
+// 		{
+// 			Item->SetCompletionState(bSuccess ? SNotificationItem::CS_Success : SNotificationItem::CS_Fail);
+// 		}
+// 	}
+//
+// 	bool ExtractMeshForTool(UStaticMesh* Mesh, int32 LOD, TArray<FVector>& OutPos, TArray<int32>& OutIdx, FString& OutError)
+// 	{
+// 		return ExtractMesh(Mesh, LOD, OutPos, OutIdx, OutError);
+// 	}
+//
+// 	int32 ResolveSourceLOD(UStaticMesh* Mesh, int32 RequestedLOD)
+// 	{
+// 		return Mesh ? ResolveLOD(Mesh, RequestedLOD) : 0;
+// 	}
+//
+// 	void FindLODDisagreements(UStaticMesh* Mesh, int32 PrimaryLOD, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+// 		const USCFToolSettings& S, TArray<int32>& OutRejected)
+// 	{
+// 		OutRejected.Reset();
+// 		if (!Mesh || S.SourceLOD >= 0) { return; }
+// 		const int32 NumLODs = Mesh->GetNumLODs();
+// 		if (NumLODs < 2) { return; }
+//
+// 		TMap<int32, double> MinCoverage;
+// 		for (const int32 Id : ClusterIds) { MinCoverage.Add(Id, 1.0); }
+//
+// 		for (int32 L = 0; L < NumLODs; ++L)
+// 		{
+// 			if (L == PrimaryLOD) { continue; }
+// 			TArray<FVector> P;
+// 			TArray<int32> I;
+// 			FString Err;
+// 			if (!ExtractMesh(Mesh, L, P, I, Err))
+// 			{
+// 				UE_LOG(LogSCF, Warning, TEXT("[%s] LOD %d skipped in the LOD comparison: %s"), *Mesh->GetName(), L, *Err);
+// 				continue;
+// 			}
+// 			for (const int32 Id : ClusterIds)
+// 			{
+// 				const double Cov = SCF::PlaneCoverage(Set, Id, P, I, S.LODMatchTolerance, S.AngleTolerance);
+// 				double& Min = MinCoverage.FindChecked(Id);
+// 				Min = FMath::Min(Min, Cov);
+// 				if (Cov < S.LODMinCoverage)
+// 				{
+// 					const SCF::FCluster& C = Set.Clusters[Id];
+// 					UE_LOG(LogSCF, Log, TEXT("[%s] plane %d (area %.0f cm2, normal %s) is only %.0f%% present in LOD %d"),
+// 						*Mesh->GetName(), Id, C.Area, *FVector(C.Normal).ToCompactString(), Cov * 100.0, L);
+// 				}
+// 			}
+// 		}
+// 		for (const int32 Id : ClusterIds)
+// 		{
+// 			if (MinCoverage.FindChecked(Id) < S.LODMinCoverage) { OutRejected.Add(Id); }
+// 		}
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] LOD comparison vs LOD %d: %d of %d plane(s) not confirmed by all LODs (min coverage %.0f%%, tolerance %.1f cm)"),
+// 			*Mesh->GetName(), PrimaryLOD, OutRejected.Num(), ClusterIds.Num(), S.LODMinCoverage * 100.0, S.LODMatchTolerance);
+// 	}
+//
+// 	UStaticMeshComponent* GetSelectedMeshComponent()
+// 	{
+// 		USelection* Sel = GEditor ? GEditor->GetSelectedActors() : nullptr;
+// 		if (!Sel) { return nullptr; }
+// 		for (FSelectionIterator It(*Sel); It; ++It)
+// 		{
+// 			AActor* A = Cast<AActor>(*It);
+// 			if (!A || Cast<ASCFMarkerActor>(A)) { continue; }
+// 			TArray<UStaticMeshComponent*> Comps;
+// 			A->GetComponents(Comps);
+// 			for (UStaticMeshComponent* C : Comps)
+// 			{
+// 				if (C && C->GetStaticMesh())
+// 				{
+// 					GLastTargetComp = C;
+// 					return C;
+// 				}
+// 			}
+// 		}
+// 		return nullptr;
+// 	}
+//
+// 	FSCFResult AddBoxFromLocalPoints(UStaticMesh* Mesh, const TArray<FVector>& LocalPoints, const USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+// 		if (LocalPoints.Num() < 3) { R.Message = TEXT("Need at least 3 points."); return R; }
+//
+// 		SCF::FPlaneRect Rect;
+// 		if (!SCF::FitRectToPoints(LocalPoints, Rect))
+// 		{
+// 			R.Message = TEXT("Points are collinear - cannot define a plane.");
+// 			return R;
+// 		}
+// 		// Face away from the mesh bounds centre so 'Behind' means 'towards the inside'.
+// 		const FVector Pivot = Mesh->GetBounds().Origin;
+// 		if (FVector::DotProduct(Rect.Normal, Rect.Center - Pivot) < 0.0)
+// 		{
+// 			SCF::FlipRect(Rect);
+// 		}
+//
+// 		TArray<SCF::FBoxResult> Boxes;
+// 		Boxes.Add(SCF::RectToBox(Rect, S.Thickness, S.GetThicknessMode(S.MarkerThicknessMode)));
+// 		R.Planes = 1;
+// 		R.Boxes = AddBoxes(Mesh, Boxes, TEXT("SCF_Marker"), S, false);
+// 		R.bOk = R.Boxes > 0;
+// 		R.Message = FString::Printf(TEXT("%s: 1 box from %d point(s)."), *Mesh->GetName(), LocalPoints.Num());
+// 		return R;
+// 	}
+//
+// 	FSCFResult AddBoxesFromPlanes(UStaticMesh* Mesh, const SCF::FPlaneSet& Set, const TArray<int32>& ClusterIds,
+// 		const SCF::FParams& P, const USCFToolSettings& S, const TCHAR* NameTag, bool bAllowClean)
+// 	{
+// 		FSCFResult R;
+// 		if (!Mesh) { R.Message = TEXT("No mesh."); return R; }
+//
+// 		const SCF::EThicknessMode Mode = S.GetThicknessMode(S.ThicknessMode);
+// 		TArray<SCF::FBoxResult> Boxes;
+// 		TArray<SCF::FConvexPrism> Prisms;
+// 		for (const int32 ci : ClusterIds)
+// 		{
+// 			TArray<SCF::FPlaneRect> Rects;
+// 			TArray<SCF::FPlanePoly> Polys;
+// 			SCF::BuildShapes(Set, ci, P, Rects, Polys);
+// 			++R.Planes;
+// 			for (const SCF::FPlanePoly& Poly : Polys)
+// 			{
+// 				if (Boxes.Num() + Prisms.Num() >= S.MaxTotalBoxes) { break; }
+// 				Prisms.Add(SCF::PolyToPrism(Poly, S.Thickness, Mode));
+// 			}
+// 			for (const SCF::FPlaneRect& Rect : Rects)
+// 			{
+// 				if (Boxes.Num() + Prisms.Num() >= S.MaxTotalBoxes) { break; }
+// 				Boxes.Add(SCF::RectToBox(Rect, S.Thickness, Mode));
+// 			}
+// 		}
+// 		if (Boxes.Num() == 0 && Prisms.Num() == 0)
+// 		{
+// 			R.Message = FString::Printf(TEXT("No shapes from %d plane(s) (filters too strict?)."), ClusterIds.Num());
+// 			return R;
+// 		}
+// 		R.Boxes = AddBoxes(Mesh, Boxes, NameTag, S, bAllowClean, &Prisms);
+// 		R.Convex = Prisms.Num();
+// 		R.bOk = R.Boxes > 0;
+// 		R.Message = FString::Printf(TEXT("%s: %d plane(s) -> %d box(es) + %d triangle/convex slab(s)."), *Mesh->GetName(), R.Planes, R.Boxes - R.Convex, R.Convex);
+// 		return R;
+// 	}
+//
+// 	FSCFResult GenerateAuto(UStaticMesh* Mesh, const USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Mesh, S.SourceLOD, Pos, Idx, R.Message))
+// 		{
+// 			return R;
+// 		}
+//
+// 		const SCF::FParams P = S.MakeParams();
+// 		SCF::FPlaneSet Set;
+// 		SCF::Analyze(Pos, Idx, P, Set);
+// 		UE_LOG(LogSCF, Log, TEXT("[%s] %d verts, %d tris -> %d plane(s) after filters"),
+// 			*Mesh->GetName(), Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
+//
+// 		TArray<int32> Ids;
+// 		for (int32 ci = 0; ci < Set.Clusters.Num(); ++ci)
+// 		{
+// 			if (S.bSkipDownFacingPlanes && Set.Clusters[ci].Normal.Z < -0.7) { continue; }
+// 			Ids.Add(ci);
+// 		}
+// 		if (Ids.Num() == 0)
+// 		{
+// 			R.Message = FString::Printf(TEXT("No boxes: %d verts, %d tris, %d plane(s). Lower 'Min Plane Area' / 'Min Box Size' or raise the tolerances."),
+// 				Pos.Num(), Idx.Num() / 3, Set.Clusters.Num());
+// 			return R;
+// 		}
+//
+// 		TArray<int32> Rejected;
+// 		FindLODDisagreements(Mesh, ResolveLOD(Mesh, S.SourceLOD), Set, Ids, S, Rejected);
+// 		if (Rejected.Num() > 0)
+// 		{
+// 			Ids.RemoveAll([&Rejected](int32 Id) { return Rejected.Contains(Id); });
+// 			if (Ids.Num() == 0)
+// 			{
+// 				R.Message = FString::Printf(TEXT("All %d plane(s) were rejected: not present in every LOD. Raise 'LOD Match Tolerance' or lower 'LOD Min Coverage'."), Rejected.Num());
+// 				return R;
+// 			}
+// 		}
+// 		R = AddBoxesFromPlanes(Mesh, Set, Ids, P, S, TEXT("SCF_Auto"), true);
+// 		if (Rejected.Num() > 0)
+// 		{
+// 			R.Message += FString::Printf(TEXT(" %d plane(s) skipped (not in all LODs)."), Rejected.Num());
+// 		}
+// 		return R;
+// 	}
+//
+// 	int32 RemoveGenerated(UStaticMesh* Mesh)
+// 	{
+// 		if (!Mesh) { return 0; }
+// 		UBodySetup* BS = Mesh->GetBodySetup();
+// 		if (!BS) { return 0; }
+// 		const FScopedTransaction Tx(LOCTEXT("RemoveTx", "Remove generated collision"));
+// 		Mesh->Modify();
+// 		BS->Modify();
+// 		const int32 N = RemoveGeneratedInternal(BS);
+// 		if (N > 0)
+// 		{
+// 			FinalizeCollision(Mesh, BS, false);
+// 		}
+// 		return N;
+// 	}
+//
+// 	void SpawnMarker(USCFToolSettings& S)
+// 	{
+// 		if (!GEditor) { return; }
+// 		UWorld* World = GEditor->GetEditorWorldContext().World();
+// 		if (!World) { return; }
+//
+// 		FMarkerContext Ctx;
+// 		FString Err;
+// 		FVector Loc = FVector::ZeroVector;
+// 		if (ResolveContext(S, Ctx, Err))
+// 		{
+// 			// Each new marker goes to the next corner of the mesh bounds (cycling through 8), so it starts near geometry.
+// 			int32 Existing = 0;
+// 			for (TActorIterator<ASCFMarkerActor> It(World); It; ++It) { ++Existing; }
+// 			const FBox Box = Ctx.Comp->Bounds.GetBox();
+// 			const int32 Corner = Existing % 8;
+// 			Loc = FVector((Corner & 1) ? Box.Max.X : Box.Min.X,
+// 				(Corner & 2) ? Box.Max.Y : Box.Min.Y,
+// 				(Corner & 4) ? Box.Max.Z : Box.Min.Z);
+// 		}
+//
+// 		FActorSpawnParameters Params;
+// 		Params.ObjectFlags |= RF_Transient;
+// 		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+// 		ASCFMarkerActor* M = World->SpawnActor<ASCFMarkerActor>(Loc, FRotator::ZeroRotator, Params);
+// 		if (M)
+// 		{
+// 			M->SetActorLabel(TEXT("SCF Marker"));
+// 			M->SetActorScale3D(FVector(S.MarkerScale)); // root = sphere, 1.0 == 100cm diameter
+// 			GEditor->SelectNone(false, true);
+// 			GEditor->SelectActor(M, true, true);
+// 		}
+// 	}
+//
+// 	FSCFResult SnapMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() == 0) { R.Message = TEXT("No markers."); return R; }
+//
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Ctx.Mesh, S.SourceLOD, Pos, Idx, R.Message)) { return R; }
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		int32 Snapped = 0;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			const FVector From = M->GetActorLocation();
+// 			double Best = (S.MarkerSnapRadius <= 0.0f) ? TNumericLimits<double>::Max() : (double)S.MarkerSnapRadius;
+// 			FVector BestWorld = From;
+// 			bool bFound = false;
+// 			for (const FVector& V : Pos)
+// 			{
+// 				const FVector W = XForm.TransformPosition(V);
+// 				const double D = FVector::Dist(W, From);
+// 				if (D <= Best) { Best = D; BestWorld = W; bFound = true; }
+// 			}
+// 			if (bFound)
+// 			{
+// 				M->SetActorLocation(BestWorld);
+// 				++Snapped;
+// 			}
+// 		}
+// 		R.bOk = Snapped > 0;
+// 		R.Boxes = Snapped;
+// 		R.Message = FString::Printf(TEXT("Snapped %d of %d marker(s) to vertices."), Snapped, Ctx.Markers.Num());
+// 		return R;
+// 	}
+//
+// 	FSCFResult BoxFromMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() < 3) { R.Message = TEXT("Need at least 3 markers."); return R; }
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		TArray<FVector> Local;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			Local.Add(XForm.InverseTransformPosition(M->GetActorLocation()));
+// 		}
+//
+// 		R = AddBoxFromLocalPoints(Ctx.Mesh, Local, S);
+// 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
+// 		return R;
+// 	}
+//
+// 	FSCFResult PlanesFromMarkers(USCFToolSettings& S)
+// 	{
+// 		FSCFResult R;
+// 		FMarkerContext Ctx;
+// 		if (!ResolveContext(S, Ctx, R.Message)) { return R; }
+// 		if (Ctx.Markers.Num() == 0) { R.Message = TEXT("No markers."); return R; }
+//
+// 		TArray<FVector> Pos;
+// 		TArray<int32> Idx;
+// 		if (!ExtractMesh(Ctx.Mesh, S.SourceLOD, Pos, Idx, R.Message)) { return R; }
+//
+// 		// Marker-picked planes are explicit, so area/size filters are relaxed.
+// 		SCF::FParams P = S.MakeParams();
+// 		P.MinPlaneArea = 0.0;
+// 		P.MinRectSize = 0.5;
+// 		P.MaxPlanes = 1000000;
+// 		SCF::FPlaneSet Set;
+// 		SCF::Analyze(Pos, Idx, P, Set);
+//
+// 		const FTransform& XForm = Ctx.Comp->GetComponentTransform();
+// 		const double Scale = FMath::Max(Ctx.Comp->GetComponentScale().GetMax(), 1e-3);
+// 		TArray<int32> Picked;
+// 		for (ASCFMarkerActor* M : Ctx.Markers)
+// 		{
+// 			const FVector L = XForm.InverseTransformPosition(M->GetActorLocation());
+// 			const int32 ci = SCF::FindClusterNearPoint(Set, L, S.MarkerPlaneSearchRadius / Scale);
+// 			if (ci >= 0) { Picked.AddUnique(ci); }
+// 		}
+// 		if (Picked.Num() == 0)
+// 		{
+// 			R.Message = TEXT("No marker is close enough to a face (see 'Marker Plane Search Radius').");
+// 			return R;
+// 		}
+//
+// 		R = AddBoxesFromPlanes(Ctx.Mesh, Set, Picked, P, S, TEXT("SCF_Plane"), false);
+// 		if (R.bOk && S.bConsumeMarkers) { ConsumeMarkers(Ctx); }
+// 		return R;
+// 	}
+//
+// 	int32 DeleteAllMarkers()
+// 	{
+// 		if (!GEditor) { return 0; }
+// 		UWorld* World = GEditor->GetEditorWorldContext().World();
+// 		int32 N = 0;
+// 		TArray<ASCFMarkerActor*> All;
+// 		for (TActorIterator<ASCFMarkerActor> It(World); It; ++It) { All.Add(*It); }
+// 		for (ASCFMarkerActor* M : All)
+// 		{
+// 			World->EditorDestroyActor(M, true);
+// 			++N;
+// 		}
+// 		return N;
+// 	}
+// }
+//
+// #undef LOCTEXT_NAMESPACE
